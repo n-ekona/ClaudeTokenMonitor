@@ -417,12 +417,16 @@ public sealed class Stats
     // root からの相対パスを '/' 区切りで返す（キャッシュのキーと走査順キーの基準）。
     private static string RelativeTo(string root, string path)
     {
+        // 区切りを先に '/' へ正規化してから prefix を比較する。Windows では
+        // ProjectsDir(環境変数由来で '/' 混じりになりうる)と f.FullName('\\' 区切り)の
+        // 区切りが食い違い、正規化前だと StartsWith が外れて絶対パスを返してしまう。
+        // すると ProjectNameFromFile の IndexOf('/') が "D:" を切り出し、全ファイルが
+        // 1 つのプロジェクトに畳まれて数値が壊れる。
+        root = root.Replace('\\', '/');
+        path = path.Replace('\\', '/');
         if (path.StartsWith(root, StringComparison.Ordinal))
-        {
-            var rel = path.Substring(root.Length).TrimStart('/', '\\');
-            return rel.Replace('\\', '/');
-        }
-        return path.Replace('\\', '/');
+            return path.Substring(root.Length).TrimStart('/');
+        return path;
     }
 
     // ProjectsDir 配下の *.jsonl を列挙し、サイズと mtime も取る（進捗バーの分母＆キャッシュ検証）。
