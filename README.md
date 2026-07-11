@@ -19,6 +19,7 @@
 - 表示通貨は日本円ほか14通貨から選べ、為替レートを自動取得する。
 - 11言語のインターフェース（日本語・英語・中国語・韓国語ほか）。ブラウザの言語から自動で選ぶ。
 - PiP（正方形）モード。常に最前面の小さなウィンドウに主要な数値を表示する。3 OS に対応し、ウィンドウの不透明度も調整できる。
+- 解析済みの行を設定ディレクトリの `cache/` に保存し、次回起動時は更新のあったファイルだけを読み直す。トランスクリプトが 1.5GB を超える環境でも、2 回目以降の起動は 1 秒未満で集計が揃う。ウィンドウは集計を待たずに表示される。
 
 ## ダウンロード
 
@@ -82,6 +83,20 @@ cd linux
 > 各 OS 版は同じダッシュボード UI（`web/index.html`）を、OS ネイティブの WebView
 > （Windows=WebView2 / macOS=WKWebView / Linux=WebKitGTK）でネイティブ表示します。
 > 集計ロジックは各 OS のネイティブ言語（C# / Swift / C）に移植して共通の仕様で動作します。
+
+## 集計の検証（メンテナ向け）
+
+集計ロジックは 3 つの言語に別々に実装されているため、数値が食い違わないことを機械的に確かめます。参照実装は `scripts/ref_merge.py` で、`--snapshot` を付けるとネイティブ版と同じ形のスナップショットを出力します。各版は `--dump-snapshot` で同じものを出力し、`scripts/parity_check.py` が両者を突き合わせます。整数は完全一致、コストは相対誤差 1e-9 で比較します。
+
+```bash
+python3 scripts/gen_test_corpus.py /tmp/synth
+export CLAUDE_PROJECTS_DIR=/tmp/synth/projects
+python3 scripts/ref_merge.py --snapshot > /tmp/ref.json
+mac/dist/ClaudeTokenMonitor.app/Contents/MacOS/ClaudeTokenMonitor --dump-snapshot > /tmp/native.json
+python3 scripts/parity_check.py /tmp/native.json /tmp/ref.json
+```
+
+`scripts/gen_test_corpus.py` が生成するコーパスには、ファイルを跨いだメッセージ ID の重複、フォルダ名が別のフォルダ名の接頭辞になっている組、1 ファイル内の複数の作業ディレクトリ、改行で終わらないファイル、壊れた JSON 行などを意図的に含めてあります。CI では 3 版それぞれについて、キャッシュあり・なしの両方でこの検証を通します。
 
 ## リリースの作り方（メンテナ向け）
 
