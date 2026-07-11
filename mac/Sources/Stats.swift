@@ -52,7 +52,10 @@ final class Stats {
     private var byProjectCanonicalMatch: [String: Bool] = [:]
     private var seenIds = Set<String>()
     private var offsets: [String: Int] = [:]
+    // 「最後に処理した行の timestamp」ではなく「timestamp の最大値」。前者は走査順に
+    // 依存するため、並列パースにも永続キャッシュにも乗らない。
     private var lastActivity: String?
+    private var lastActivityAt: Date?
     private let startedAt: String
 
     private var timer: DispatchSourceTimer?
@@ -213,6 +216,7 @@ final class Stats {
         seenIds.removeAll()
         offsets.removeAll()
         lastActivity = nil
+        lastActivityAt = nil
     }
 
     // 監視対象パスを変更し、全クリアして再スキャン。空文字なら既定へ戻す。
@@ -292,10 +296,18 @@ final class Stats {
     private struct FileEntry {
         let path: String
         let size: Int
+        let sortKey: [UInt8]   // フルパスの UTF-8 バイト列。走査順はこれで決める。
     }
 
     // projectsDir 配下の *.jsonl を列挙し、サイズも取る（進捗バーの分母になる）。
-    // 全 4,772 ファイルの stat スイープは実測 21ms で、最速のパースより 300 倍安い。
+    // 全 4,875 ファイルの stat スイープは実測 21ms で、最速のパースより 300 倍安い。
+    //
+    // 走査順はフルパスの UTF-8 バイト昇順に固定する（= scripts/ref_merge.py が
+    // sorted() で採っている順序）。重複排除が message.id の先勝ちで、重複コピー間で
+    // usage が食い違う ID が 15,757 件あるため、走査順は表示される金額を左右する。
+    // OS の列挙順(FileManager.enumerator)に任せると 3 版で数値がずれる。
+    // Swift の String の < は Unicode 正規等価に基づく順序でコードポイント順ではないため、
+    // C#/C/Python と一致させるには UTF-8 バイト列で比較する必要がある。
     private func enumerateFiles() -> [FileEntry] {
         lock.lock()
         let root = projectsDir
@@ -309,8 +321,9 @@ final class Stats {
             let p = (root as NSString).appendingPathComponent(rel)
             let size = (try? fm.attributesOfItem(atPath: p))
                 .flatMap { ($0[.size] as? NSNumber)?.intValue } ?? 0
-            out.append(FileEntry(path: p, size: size))
+            out.append(FileEntry(path: p, size: size, sortKey: Array(p.utf8)))
         }
+        out.sort { $0.sortKey.lexicographicallyPrecedes($1.sortKey) }
         return out
     }
 
@@ -491,12 +504,13 @@ final class Stats {
         applyKey(&byModel, model, input, output, w5, w1, cacheRead, cost)
         applyKey(&byProject, project, input, output, w5, w1, cacheRead, cost)
 
-        if let ts = root["timestamp"] as? String {
-            lastActivity = ts
-            if let date = parseTimestamp(ts) {
-                let dayKey = dayFmt.string(from: date)
-                applyKey(&byDay, dayKey, input, output, w5, w1, cacheRead, cost)
+        if let ts = root["timestamp"] as? String, let date = parseTimestamp(ts) {
+            if lastActivityAt == nil || date > lastActivityAt! {
+                lastActivityAt = date
+                lastActivity = ts
             }
+            let dayKey = dayFmt.string(from: date)
+            applyKey(&byDay, dayKey, input, output, w5, w1, cacheRead, cost)
         }
         return true
     }
