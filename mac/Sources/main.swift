@@ -310,6 +310,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 }
 
+// パリティ検証用: GUI を起動せず、集計 snapshot を標準出力に吐いて終了する。
+// scripts/parity_check.py が 3 版と参照実装 scripts/ref_merge.py の出力を突き合わせる。
+if CommandLine.arguments.contains("--dump-snapshot") {
+    let dumpStats = Stats()
+    dumpStats.scanOnce()
+    print(dumpStats.snapshotJson())
+    exit(0)
+}
+
 // アプリ起動
 let app = NSApplication.shared
 let delegate = AppDelegate()

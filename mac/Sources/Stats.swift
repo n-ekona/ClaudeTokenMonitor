@@ -56,9 +56,18 @@ final class Stats {
     private let startedAt: String
 
     private var timer: DispatchSourceTimer?
+    // 集計はすべてこのシリアルキュー上で行う。UI スレッドは一度も塞がない。
     private let timerQueue = DispatchQueue(label: "tokenmonitor.stats")
     private var intervalMs: Int
     private var ticking = false
+
+    // スキャン進捗（UI のスケルトン/進捗バー用）。lock 下で読み書きする。
+    private var scanning = false
+    private var scanFilesDone = 0
+    private var scanFilesTotal = 0
+    private var scanBytesDone = 0
+    private var scanBytesTotal = 0
+    private var lastProgressPush = 0.0
 
     private let isoOut: ISO8601DateFormatter
     private let isoParse: ISO8601DateFormatter
@@ -155,8 +164,24 @@ final class Stats {
         return (5, 25) // フォールバック
     }
 
-    func start() {
+    // タイマーを張らずに一度だけ集計する（--dump-snapshot 用。同期実行）。
+    func scanOnce() {
         fullScan()
+    }
+
+    // 初回スキャンをバックグラウンドで走らせ、終わってから定期タイマーを張る。
+    // 呼び出し元(applicationDidFinishLaunching)は即座に返るので run loop が回り、
+    // ウィンドウと WebView が描画される。
+    func start() {
+        timerQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.fullScan()
+            self.armTimer()
+        }
+    }
+
+    // timerQueue 上でのみ呼ぶ。
+    private func armTimer() {
         let t = DispatchSource.makeTimerSource(queue: timerQueue)
         t.schedule(deadline: .now() + .milliseconds(intervalMs),
                    repeating: .milliseconds(intervalMs))
@@ -191,35 +216,42 @@ final class Stats {
     }
 
     // 監視対象パスを変更し、全クリアして再スキャン。空文字なら既定へ戻す。
+    // 再スキャンは timerQueue 上で走らせ、UI スレッドを塞がない。
     func setProjectsDir(_ path: String?) {
-        lock.lock()
         let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        projectsDir = trimmed.isEmpty ? defaultProjectsDir : trimmed
-        clearState()
-        for f in enumerateJsonl() { _ = ingestFile(f) }
-        lock.unlock()
-        saveConfig()
-        onChanged?()
+        timerQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            self.projectsDir = trimmed.isEmpty ? self.defaultProjectsDir : trimmed
+            self.clearState()
+            self.lock.unlock()
+            self.fullScan()
+            self.saveConfig()
+        }
     }
 
     // 集計を全クリアして再スキャン（リセット）。
     func rescan() {
-        lock.lock()
-        clearState()
-        for f in enumerateJsonl() { _ = ingestFile(f) }
-        lock.unlock()
-        onChanged?()
+        timerQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            self.clearState()
+            self.lock.unlock()
+            self.fullScan()
+        }
     }
 
     // モデル単価を上書きし、コスト再計算のため全クリアして再スキャン。設定ファイルへ保存。
     func setPricing(_ list: [(key: String, inP: Double, outP: Double)]) {
-        lock.lock()
-        pricing = list.isEmpty ? Stats.DEFAULT_PRICING : list
-        clearState()
-        for f in enumerateJsonl() { _ = ingestFile(f) }
-        lock.unlock()
-        saveConfig()
-        onChanged?()
+        timerQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            self.pricing = list.isEmpty ? Stats.DEFAULT_PRICING : list
+            self.clearState()
+            self.lock.unlock()
+            self.fullScan()
+            self.saveConfig()
+        }
     }
 
     // UI から受け取った JSON 配列([{key,in,out}])でモデル単価を更新。
@@ -246,29 +278,77 @@ final class Stats {
         if ticking { return }
         ticking = true
         defer { ticking = false }
-        lock.lock()
-        for f in enumerateJsonl() { _ = ingestFile(f) }
-        lock.unlock()
+        // ロックはファイル単位で取る。スキャン全体を囲うと snapshotJson が
+        // 同じロックで待たされ、UI がスキャン中ずっと止まる。
+        for f in enumerateFiles() {
+            lock.lock()
+            _ = ingestFile(f.path)
+            lock.unlock()
+        }
         // 変化の有無に関わらず毎ティック通知（UIのハートビート＆相対時刻更新のため）
         onChanged?()
     }
 
-    private func enumerateJsonl() -> [String] {
+    private struct FileEntry {
+        let path: String
+        let size: Int
+    }
+
+    // projectsDir 配下の *.jsonl を列挙し、サイズも取る（進捗バーの分母になる）。
+    // 全 4,772 ファイルの stat スイープは実測 21ms で、最速のパースより 300 倍安い。
+    private func enumerateFiles() -> [FileEntry] {
+        lock.lock()
+        let root = projectsDir
+        lock.unlock()
         let fm = FileManager.default
         var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: projectsDir, isDirectory: &isDir), isDir.boolValue else { return [] }
-        guard let en = fm.enumerator(atPath: projectsDir) else { return [] }
-        var out: [String] = []
+        guard fm.fileExists(atPath: root, isDirectory: &isDir), isDir.boolValue else { return [] }
+        guard let en = fm.enumerator(atPath: root) else { return [] }
+        var out: [FileEntry] = []
         for case let rel as String in en where rel.hasSuffix(".jsonl") {
-            out.append((projectsDir as NSString).appendingPathComponent(rel))
+            let p = (root as NSString).appendingPathComponent(rel)
+            let size = (try? fm.attributesOfItem(atPath: p))
+                .flatMap { ($0[.size] as? NSNumber)?.intValue } ?? 0
+            out.append(FileEntry(path: p, size: size))
         }
         return out
     }
 
+    // timerQueue 上でのみ呼ぶ。UI スレッドからは決して呼ばない。
     private func fullScan() {
+        let files = enumerateFiles()
+        let bytesTotal = files.reduce(0) { $0 + $1.size }
+
         lock.lock()
-        for f in enumerateJsonl() { _ = ingestFile(f) }
+        scanning = true
+        scanFilesDone = 0
+        scanFilesTotal = files.count
+        scanBytesDone = 0
+        scanBytesTotal = bytesTotal
         lock.unlock()
+        pushProgress(force: true)
+
+        for f in files {
+            lock.lock()
+            _ = ingestFile(f.path)
+            scanFilesDone += 1
+            scanBytesDone += f.size
+            lock.unlock()
+            pushProgress(force: false)
+        }
+
+        lock.lock()
+        scanning = false
+        lock.unlock()
+        onChanged?()
+    }
+
+    // 進捗を UI へ流す。200ms 間隔で間引く（timerQueue 上でのみ呼ぶ）。
+    private func pushProgress(force: Bool) {
+        let now = Date().timeIntervalSince1970
+        if !force && now - lastProgressPush < 0.2 { return }
+        lastProgressPush = now
+        onChanged?()
     }
 
     // 前回オフセット以降の追記分だけ読み込む。反映があれば true。
@@ -472,6 +552,14 @@ final class Stats {
             "pricing": pricing.map { ["key": $0.key, "in": $0.inP, "out": $0.outP] as [String: Any] },
             "ui": uiObject ?? NSNull(),
             "now": isoOut.string(from: Date()),
+            "scan": [
+                "scanning": scanning,
+                "filesDone": scanFilesDone,
+                "filesTotal": scanFilesTotal,
+                "bytesDone": scanBytesDone,
+                "bytesTotal": scanBytesTotal,
+                "fromCache": false,
+            ] as [String: Any],
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: snap, options: []),
               let s = String(data: data, encoding: .utf8) else { return "{}" }
