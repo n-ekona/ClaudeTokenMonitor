@@ -86,11 +86,22 @@ final class Stats {
     private var lastActivityEpoch = -Double.infinity
 
     // ---- 正本となる事実（これだけが取り込みで更新される）----
+
+    // ファイルの同一性。size/mtimeNs は「その内容を読んだときに観測した値」でなければならない。
+    // 終了時に stat し直した値を古い行データと組にして書くと、次回起動で (size, mtime) が
+    // 一致してしまい、古い行を再利用してトークンを静かに失う。
+    private struct FileState {
+        let rel: String
+        let size: Int          // 読んだ時点で観測したサイズ
+        let mtimeNs: Int64     // 読んだ時点で観測した mtime
+        let consumed: Int      // 完全行として消費したバイト数
+        let tailHash: UInt64   // consumed 直前 512B のハッシュ
+    }
+
     private var filesOrder: [String] = []          // 正準順序のファイルパス
     private var fileRows: [String: [Row]] = [:]
     private var fileCwds: [String: [String]] = [:]
-    private var offsets: [String: Int] = [:]
-    private var fileTail: [String: UInt64] = [:]   // consumed 直前 512B のハッシュ（キャッシュ検証用）
+    private var fileState: [String: FileState] = [:]
 
     private let startedAt: String
 
@@ -151,7 +162,12 @@ final class Stats {
         guard let data = FileManager.default.contents(atPath: configPath),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else { return } // 無い/壊れた設定は無視して既定で動く
-        if let pd = obj["projectsDir"] as? String,
+        // CLAUDE_PROJECTS_DIR が指定されているときは config.json で上書きしない。
+        // 上書きすると、パリティ検証が意図したディレクトリではなく実データを見てしまい、
+        // 「一致した」という結果自体が無意味になる。
+        let envDir = ProcessInfo.processInfo.environment["CLAUDE_PROJECTS_DIR"] ?? ""
+        if envDir.isEmpty,
+           let pd = obj["projectsDir"] as? String,
            !pd.trimmingCharacters(in: .whitespaces).isEmpty {
             projectsDir = pd
         }
@@ -292,23 +308,19 @@ final class Stats {
     }
 
     // タイマーを停止し、キャッシュを書き出す（ウィンドウ終了時に呼ぶ）。
+    //
+    // ここで stat をやり直してはならない。終了時に観測した新しい (size, mtime) を、最後の
+    // ティック時点の古い行データと組にして書くと、次回起動の再利用判定 (size, mtime が一致)
+    // が通ってしまい、最後のティック以降に追記された分を永久に読まなくなる。書き出すのは
+    // 「そのファイルを読んだときに観測した値」だけである。
     func stop() {
         timer?.cancel()
         timer = nil
         lock.lock()
         let root = projectsDir
-        let files = filesOrder.compactMap { p -> FileEntry? in
-            var st = stat()
-            guard stat(p, &st) == 0 else { return nil }
-            let rel = p.hasPrefix(root + "/") ? String(p.dropFirst(root.count + 1)) : p
-            return FileEntry(path: p, rel: rel, size: Int(st.st_size),
-                             mtimeNs: Int64(st.st_mtimespec.tv_sec) * 1_000_000_000
-                                    + Int64(st.st_mtimespec.tv_nsec),
-                             sortKey: Stats.sortKey(relative: rel))
-        }
-        let text = files.isEmpty ? nil : cacheText(files: files)
+        let snap = filesOrder.isEmpty ? nil : cacheSnapshot()
         lock.unlock()
-        if let text = text { writeCache(for: root, text: text) }
+        if let snap = snap { writeCache(for: root, text: Stats.cacheText(snap)) }
     }
 
     // ---- ファイル列挙 --------------------------------------------------------
@@ -361,12 +373,21 @@ final class Stats {
                 let child = dir + "/" + name
                 let childRel = rel.isEmpty ? name : rel + "/" + name
 
-                if ent.pointee.d_type == UInt8(DT_DIR) {
+                let dtype = ent.pointee.d_type
+                if dtype == UInt8(DT_DIR) {
                     stack.append((child, childRel))
                     continue
                 }
-                // DT_UNKNOWN を返すファイルシステムがあるので、その場合は stat で確かめる。
+                // d_type を埋めないファイルシステムがある（DT_UNKNOWN）。そこで打ち切ると
+                // ディレクトリごと見落とすので、stat で確かめて必要なら降りる。
                 // シンボリックリンクの先がディレクトリでも辿らない（ループを踏まないため）。
+                if dtype == UInt8(DT_UNKNOWN) {
+                    var st = stat()
+                    if stat(child, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR {
+                        stack.append((child, childRel))
+                        continue
+                    }
+                }
                 guard name.hasSuffix(".jsonl") else { continue }
                 var st = stat()
                 guard stat(child, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
@@ -515,6 +536,9 @@ final class Stats {
         UnsafeBufferPointer(rebasing: line[r])
     }
 
+    // 壊れた/細工されたキャッシュに巨大な数値が入っていても落ちてはならない。
+    // Swift の `*`/`+` はオーバーフローでトラップする（= クラッシュループになる）ので、
+    // 桁あふれを検出して nil を返し、キャッシュ全体を捨ててフルスキャンに落ちる。
     private static func parseInt(_ b: UnsafeBufferPointer<UInt8>) -> Int? {
         if b.isEmpty { return nil }
         var v = 0
@@ -525,7 +549,11 @@ final class Stats {
         while i < b.count {
             let c = b[i]
             guard c >= 0x30, c <= 0x39 else { return nil }
-            v = v * 10 + Int(c - 0x30)
+            let (m, o1) = v.multipliedReportingOverflow(by: 10)
+            if o1 { return nil }
+            let (s, o2) = m.addingReportingOverflow(Int(c - 0x30))
+            if o2 { return nil }
+            v = s
             i += 1
         }
         return neg ? -v : v
@@ -536,7 +564,11 @@ final class Stats {
         var v: UInt64 = 0
         for c in b {
             guard c >= 0x30, c <= 0x39 else { return nil }
-            v = v &* 10 &+ UInt64(c - 0x30)
+            let (m, o1) = v.multipliedReportingOverflow(by: 10)
+            if o1 { return nil }
+            let (s, o2) = m.addingReportingOverflow(UInt64(c - 0x30))
+            if o2 { return nil }
+            v = s
         }
         return v
     }
@@ -633,19 +665,31 @@ final class Stats {
         return valid ? out : [:]
     }
 
-    // lock 下で呼ぶ（fileRows/fileCwds/offsets を読むため）。書き出しは lock の外で行う。
-    private func cacheText(files: [FileEntry]) -> String {
-        var out = "#CTMR\t\(Stats.cacheSchemaVersion)\n"
+    // 書き出す内容を lock 下でコピーする（配列/辞書は COW なので実体の複製は起きない）。
+    // 16MB のテキスト組み立ては lock の外でやる。lock 下でやると snapshotJson が
+    // その間ずっと待たされ、UI が 300ms 級で固まる。
+    private struct CacheSnapshot {
+        let order: [String]
+        let state: [String: FileState]
+        let rows: [String: [Row]]
+        let cwds: [String: [String]]
+    }
+
+    private func cacheSnapshot() -> CacheSnapshot {
+        CacheSnapshot(order: filesOrder, state: fileState, rows: fileRows, cwds: fileCwds)
+    }
+
+    private static func cacheText(_ s: CacheSnapshot) -> String {
+        var out = "#CTMR\t\(cacheSchemaVersion)\n"
         out.reserveCapacity(1 << 24)
-        for f in files {
-            guard let consumed = offsets[f.path] else { continue }
-            let cwds = fileCwds[f.path] ?? []
-            let rows = fileRows[f.path] ?? []
-            let th = fileTail[f.path] ?? 0
-            out += "F\t\(Stats.escape(f.rel))\t\(f.size)\t\(f.mtimeNs)\t\(consumed)\t\(th)\t\(cwds.count)\t\(rows.count)\n"
-            for c in cwds { out += "C\t\(Stats.escape(c))\n" }
+        for path in s.order {
+            guard let st = s.state[path] else { continue }
+            let cwds = s.cwds[path] ?? []
+            let rows = s.rows[path] ?? []
+            out += "F\t\(escape(st.rel))\t\(st.size)\t\(st.mtimeNs)\t\(st.consumed)\t\(st.tailHash)\t\(cwds.count)\t\(rows.count)\n"
+            for c in cwds { out += "C\t\(escape(c))\n" }
             for r in rows {
-                out += "R\t\(Stats.escape(r.id))\t\(Stats.escape(r.model))\t\(Stats.escape(r.ts))"
+                out += "R\t\(escape(r.id))\t\(escape(r.model))\t\(escape(r.ts))"
                 out += "\t\(r.input)\t\(r.output)\t\(r.cw5)\t\(r.cw1)\t\(r.cread)\n"
             }
         }
@@ -677,19 +721,64 @@ final class Stats {
         return now
     }
 
+    // 既知の状態（キャッシュ or メモリ）と現在の (size, mtime) から読み方を決める。
+    // fullScan と tick で同じ規則を使う。
+    //
+    //   reuse : (size, mtime) が一致 = 変化なし。ファイルを開かない。
+    //   append: 伸びている。前半が書き換わっていないことを末尾ハッシュで確認して追記分だけ読む。
+    //   full  : それ以外（縮んだ・同サイズで中身が変わった・未知）。0 から読み直す。
+    //
+    // 同サイズのまま中身が書き換えられた場合、mtime は必ず変わるので reuse には入らず、
+    // f.size > consumed も成り立たない（consumed == size）ので append にも入らず、full になる。
+    private enum ReadPlan {
+        case reuse
+        case append(from: Int)
+        case full
+    }
+
+    private struct Known {
+        let size: Int
+        let mtimeNs: Int64
+        let consumed: Int
+        let tailHash: UInt64
+    }
+
+    private static func planFor(_ f: FileEntry, known: Known?) -> ReadPlan {
+        guard let k = known else { return .full }
+        if k.size == f.size && k.mtimeNs == f.mtimeNs { return .reuse }
+        if f.size > k.consumed, tailHash(path: f.path, consumed: k.consumed) == k.tailHash {
+            return .append(from: k.consumed)
+        }
+        return .full
+    }
+
+    // 監視対象がディレクトリとして見えるか。ネットワークボリュームや、UI から指定したパスが
+    // 一時的に見えなくなることがある。そのとき列挙は空を返すが、それを「全部消えた」と解釈して
+    // 集計とキャッシュを捨ててはならない。
+    private func projectsDirIsReadable(_ root: String) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: root, isDirectory: &isDir) && isDir.boolValue
+    }
+
     private func fullScan(useCache: Bool = true) {
         var t = Date().timeIntervalSince1970
         lock.lock()
         let root = projectsDir
         lock.unlock()
 
+        guard projectsDirIsReadable(root) else {
+            lock.lock()
+            scanning = false
+            lock.unlock()
+            onChanged?()
+            return
+        }
+
         let files = enumerateFiles()
         t = Stats.mark("enumerate", t)
         let cache = useCache ? loadCache(for: root) : [:]
         t = Stats.mark("loadCache", t)
 
-        // 各ファイルの扱いを決める。キャッシュが (size, mtime, 末尾ハッシュ) すべてで
-        // 一致すれば読まない。伸びているだけなら追記分だけ読む。それ以外は読み直す。
         let reuse = 0, append = 1, full = 2
         var plan = [Int](repeating: full, count: files.count)
         var entry = [CacheEntry?](repeating: nil, count: files.count)
@@ -697,28 +786,23 @@ final class Stats {
         var workIdx = [Int](repeating: -1, count: files.count)
 
         for (i, f) in files.enumerated() {
-            if let c = cache[f.rel] {
-                // サイズと mtime(ナノ秒)が一致すれば変化なしとみなし、ファイルを開かない。
-                // 4,875 ファイルを毎回開いて末尾を読むのは、ウォーム起動では割に合わない。
-                if c.size == f.size && c.mtimeNs == f.mtimeNs {
-                    plan[i] = reuse
-                    entry[i] = c
-                    continue
-                }
-                // 伸びている場合だけ、前半が書き換わっていないことを末尾ハッシュで確認してから
-                // 追記分を読む。ここは mtime が必ず変わっているので mtime では判定できない。
-                if f.size > c.consumed,
-                   Stats.tailHash(path: f.path, consumed: c.consumed) == c.tailHash {
-                    plan[i] = append
-                    entry[i] = c
-                    workIdx[i] = work.count
-                    work.append((i, c.consumed, f.size - c.consumed))
-                    continue
-                }
+            let c = cache[f.rel]
+            let known = c.map { Known(size: $0.size, mtimeNs: $0.mtimeNs,
+                                      consumed: $0.consumed, tailHash: $0.tailHash) }
+            switch Stats.planFor(f, known: known) {
+            case .reuse:
+                plan[i] = reuse
+                entry[i] = c
+            case .append(let from):
+                plan[i] = append
+                entry[i] = c
+                workIdx[i] = work.count
+                work.append((i, from, f.size - from))
+            case .full:
+                plan[i] = full
+                workIdx[i] = work.count
+                work.append((i, 0, f.size))
             }
-            plan[i] = full
-            workIdx[i] = work.count
-            work.append((i, 0, f.size))
         }
 
         t = Stats.mark("plan", t)
@@ -767,13 +851,11 @@ final class Stats {
         filesOrder = files.map { $0.path }
         fileRows.removeAll(keepingCapacity: true)
         fileCwds.removeAll(keepingCapacity: true)
-        offsets.removeAll(keepingCapacity: true)
-        fileTail.removeAll(keepingCapacity: true)
+        fileState.removeAll(keepingCapacity: true)
         // 4,875 件を入れる辞書を空から育てると再ハッシュだけで 130ms 溶ける。
         fileRows.reserveCapacity(files.count)
         fileCwds.reserveCapacity(files.count)
-        offsets.reserveCapacity(files.count)
-        fileTail.reserveCapacity(files.count)
+        fileState.reserveCapacity(files.count)
 
         for (i, f) in files.enumerated() {
             switch plan[i] {
@@ -781,8 +863,8 @@ final class Stats {
                 guard let c = entry[i] else { continue }
                 fileRows[f.path] = c.rows
                 if !c.cwds.isEmpty { fileCwds[f.path] = c.cwds }
-                offsets[f.path] = c.consumed
-                fileTail[f.path] = c.tailHash
+                fileState[f.path] = FileState(rel: f.rel, size: f.size, mtimeNs: f.mtimeNs,
+                                              consumed: c.consumed, tailHash: c.tailHash)
 
             case append:
                 guard let c = entry[i] else { continue }
@@ -798,15 +880,15 @@ final class Stats {
                 }
                 fileRows[f.path] = rows
                 if !cwds.isEmpty { fileCwds[f.path] = cwds }
-                offsets[f.path] = consumed
-                fileTail[f.path] = th
+                fileState[f.path] = FileState(rel: f.rel, size: f.size, mtimeNs: f.mtimeNs,
+                                              consumed: consumed, tailHash: th)
 
             default:
                 guard workIdx[i] >= 0, let pf = results[workIdx[i]] else { continue }
                 fileRows[f.path] = pf.rows
                 if !pf.cwds.isEmpty { fileCwds[f.path] = pf.cwds }
-                offsets[f.path] = pf.consumed
-                fileTail[f.path] = pf.tailHash
+                fileState[f.path] = FileState(rel: f.rel, size: f.size, mtimeNs: f.mtimeNs,
+                                              consumed: pf.consumed, tailHash: pf.tailHash)
             }
         }
 
@@ -816,11 +898,11 @@ final class Stats {
         scanning = false
         // キャッシュに反映すべき変化があるときだけ書き戻す。
         let dirty = !work.isEmpty || cache.count != files.count
-        let text = dirty ? cacheText(files: files) : nil
+        let snap = dirty ? cacheSnapshot() : nil
         lock.unlock()
 
         onChanged?()
-        if let text = text { writeCache(for: root, text: text) }
+        if let snap = snap { writeCache(for: root, text: Stats.cacheText(snap)) }
         _ = Stats.mark("saveCache", t)
     }
 
@@ -831,23 +913,35 @@ final class Stats {
         ticking = true
         defer { ticking = false }
 
+        lock.lock()
+        let root = projectsDir
+        lock.unlock()
+
+        // 監視対象が一時的に見えないだけのときに、集計とキャッシュを捨ててはならない。
+        guard projectsDirIsReadable(root) else {
+            onChanged?()
+            return
+        }
+
         let files = enumerateFiles()
         let order = files.map { $0.path }
 
         lock.lock()
-        let known = offsets
+        let known = fileState
         let orderChanged = (filesOrder != order)
         lock.unlock()
 
-        // 追記(append) と 作り直し(replace) を分ける
+        // fullScan と同じ規則で読み方を決める。size だけを見て mtime を見ないと、
+        // 同サイズのまま中身が書き換えられたファイルが永久に見えなくなる。
         var work: [(entry: FileEntry, offset: Int, replace: Bool)] = []
         for f in files {
-            guard let off = known[f.path] else {
-                work.append((f, 0, true))          // 新規
-                continue
+            let k = known[f.path].map { Known(size: $0.size, mtimeNs: $0.mtimeNs,
+                                              consumed: $0.consumed, tailHash: $0.tailHash) }
+            switch Stats.planFor(f, known: k) {
+            case .reuse: break
+            case .append(let from): work.append((f, from, false))
+            case .full: work.append((f, 0, true))
             }
-            if f.size < off { work.append((f, 0, true)) }      // 縮んだ = 作り直し
-            else if f.size > off { work.append((f, off, false)) } // 追記
         }
 
         var results = [ParsedFile?](repeating: nil, count: work.count)
@@ -863,32 +957,33 @@ final class Stats {
         var changed = orderChanged
         for (i, w) in work.enumerated() {
             guard let pf = results[i] else { continue }
+            let f = w.entry
             if w.replace {
-                fileRows[w.entry.path] = pf.rows
-                fileCwds[w.entry.path] = pf.cwds
-                offsets[w.entry.path] = pf.consumed
-                fileTail[w.entry.path] = pf.tailHash
+                fileRows[f.path] = pf.rows
+                fileCwds[f.path] = pf.cwds
+                fileState[f.path] = FileState(rel: f.rel, size: f.size, mtimeNs: f.mtimeNs,
+                                              consumed: pf.consumed, tailHash: pf.tailHash)
                 changed = true
-            } else if pf.consumed > 0 {
-                fileRows[w.entry.path, default: []].append(contentsOf: pf.rows)
+            } else {
+                fileRows[f.path, default: []].append(contentsOf: pf.rows)
                 if !pf.cwds.isEmpty {
-                    var cwds = fileCwds[w.entry.path] ?? []
+                    var cwds = fileCwds[f.path] ?? []
                     for cw in pf.cwds where !cwds.contains(cw) { cwds.append(cw) }
-                    fileCwds[w.entry.path] = cwds
+                    fileCwds[f.path] = cwds
                 }
-                offsets[w.entry.path] = w.offset + pf.consumed
-                fileTail[w.entry.path] = pf.tailHash
+                fileState[f.path] = FileState(rel: f.rel, size: f.size, mtimeNs: f.mtimeNs,
+                                              consumed: w.offset + pf.consumed,
+                                              tailHash: pf.tailHash)
                 changed = true
             }
         }
         // 消えたファイルを落とす
         if orderChanged {
             let live = Set(order)
-            for p in offsets.keys where !live.contains(p) {
-                offsets.removeValue(forKey: p)
+            for p in fileState.keys where !live.contains(p) {
+                fileState.removeValue(forKey: p)
                 fileRows.removeValue(forKey: p)
                 fileCwds.removeValue(forKey: p)
-                fileTail.removeValue(forKey: p)
             }
             filesOrder = order
         }
@@ -901,11 +996,10 @@ final class Stats {
         // なので、そのたびに十数 MB を書き直す意味はない。
         let now = Date().timeIntervalSince1970
         let due = changed && (now - lastCacheSave >= 30)
-        let text = due ? cacheText(files: files) : nil
-        let root = projectsDir
+        let snap = due ? cacheSnapshot() : nil
         lock.unlock()
 
-        if let text = text { writeCache(for: root, text: text) }
+        if let snap = snap { writeCache(for: root, text: Stats.cacheText(snap)) }
 
         // 変化の有無に関わらず毎ティック通知（UI のハートビート＆相対時刻更新のため）。
         // 同一スナップショットの再描画は web 側で抑止する。
@@ -1044,7 +1138,25 @@ final class Stats {
             }
         }
 
-        // 完全行(最後の改行まで)のバイト数 = 読んだ総量 - 末尾の未完行。
+        // 末尾が改行で終わっていないファイル。クラッシュしたセッションは「完全な 1 行だけ書いて
+        // 改行を書けずに死んだ」状態を残す。それを常に捨てると、そのメッセージは永久に失われる。
+        //
+        // 完全な JSON オブジェクトとして読めるなら 1 行として処理し、消費位置もそこまで進める。
+        // 読めなければ書きかけとみなして次回へ持ち越す（書きかけの JSON はまず妥当にならない）。
+        // 直後に書き手が改行と次の行を追記した場合、次回はその改行から読み始めることになり、
+        // 空行として無視されるだけなので二重計上は起きない。
+        if !carry.isEmpty {
+            var consumedTail = false
+            carry.withUnsafeBufferPointer { c in
+                if isJsonObjectLine(c) {
+                    processLineBytes(c, into: &pf)
+                    consumedTail = true
+                }
+            }
+            if consumedTail { carry.removeAll(keepingCapacity: true) }
+        }
+
+        // 完全行のバイト数 = 読んだ総量 - 持ち越した未完行。
         // 旧実装はここでデコード後の文字列を再エンコードした長さを使っていたため、
         // 不正な UTF-8 が U+FFFD(3 バイト)に化けるとオフセットが実データを飛び越え、
         // 以後そのファイルへの追記を永久に取りこぼしていた。
@@ -1138,6 +1250,15 @@ final class Stats {
         b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d
     }
 
+    // 改行で終わっていない末尾の行が、完全な JSON オブジェクトとして読めるか。
+    private static func isJsonObjectLine(_ b: UnsafeBufferPointer<UInt8>) -> Bool {
+        var hasContent = false
+        for i in 0..<b.count where !isJsonSpace(b[i]) { hasContent = true; break }
+        if !hasContent { return false }
+        guard let o = try? JSONSerialization.jsonObject(with: Data(buffer: b)) else { return false }
+        return o is [String: Any]
+    }
+
     // パース済みの 1 行から、集計に必要な事実だけを抜き出す。コストはここでは計算しない。
     private static func extractRow(_ root: [String: Any]) -> Row? {
         guard (root["type"] as? String) == "assistant" else { return nil }
@@ -1193,6 +1314,14 @@ final class Stats {
               let h = num(11, 2), b[13] == 0x3a,
               let mi = num(14, 2), b[16] == 0x3a,
               let se = num(17, 2)
+        else { return nil }
+
+        // 値域を検査する。壊れた 1 行の timestamp("9999-99-99T99:99:99Z" など)が
+        // lastActivity を乗っ取り、日別グラフに幻の日を作るのを防ぐ。
+        guard y >= 1970, y <= 2100,
+              mo >= 1, mo <= 12,
+              d >= 1, d <= 31,
+              h <= 23, mi <= 59, se <= 60      // 60 は閏秒
         else { return nil }
 
         var i = 19
