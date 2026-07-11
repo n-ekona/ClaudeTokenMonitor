@@ -1490,7 +1490,7 @@ function renderHeatmap(days){
 }
 
 let lastDailySig = null;
-function dailySig(days){ let s = 0; for (const d of days) s += d.tokens; return days.length + ':' + s; }
+function dailySig(days){ let s = 0, c = 0; for (const d of days){ s += d.tokens; c += d.cost; } return days.length + ':' + s + ':' + c; }
 function renderTimeline(d){
   const days = d.daily || [];
   const sig = dailySig(days);

@@ -24,6 +24,7 @@ PRICING = [
     ("claude-opus-4-8", 5, 25), ("claude-opus-4-7", 5, 25),
     ("claude-opus-4-6", 5, 25), ("claude-opus-4-5", 5, 25),
     ("claude-opus-4-1", 15, 75), ("claude-opus-4-0", 15, 75),
+    ("claude-sonnet-5", 3, 15),
     ("claude-sonnet-4-6", 3, 15), ("claude-sonnet-4-5", 3, 15),
     ("claude-sonnet-4-0", 3, 15), ("claude-haiku-4-5", 1, 5),
     ("claude-3-5-haiku", 0.8, 4), ("claude-3-haiku", 0.25, 1.25),
@@ -56,7 +57,14 @@ def display_path(p):
 
 def get_int(d, k):
     v = d.get(k)
-    return v if isinstance(v, int) else 0
+    # 整数以外(float の 100.0 / 1e5、bool、null、文字列)は 0。bool は int の
+    # サブクラスなので明示的に除く。トークン数として妥当なのは「0 以上・int64 に
+    # 収まる整数」だけ。負・範囲外は 0 とみなし、ネイティブ3版(int64)と揃える。
+    if not isinstance(v, int) or isinstance(v, bool):
+        return 0
+    if v < 0 or v >= 2 ** 63:
+        return 0
+    return v
 
 
 # --- タイムスタンプ ---------------------------------------------------------

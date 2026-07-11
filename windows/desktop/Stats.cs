@@ -33,6 +33,7 @@ public sealed class Stats
         ("claude-opus-4-5", 5, 25),
         ("claude-opus-4-1", 15, 75),
         ("claude-opus-4-0", 15, 75),
+        ("claude-sonnet-5", 3, 15),
         ("claude-sonnet-4-6", 3, 15),
         ("claude-sonnet-4-5", 3, 15),
         ("claude-sonnet-4-0", 3, 15),
@@ -750,7 +751,11 @@ public sealed class Stats
                 || !ParseULong(line.Slice(fs[5], fe[5] - fs[5]), out var th)
                 || !ParseLong(line.Slice(fs[6], fe[6] - fs[6]), out var cwdCount)
                 || !ParseLong(line.Slice(fs[7], fe[7] - fs[7]), out var rowCount)
-                || cwdCount < 0 || rowCount < 0)
+                || cwdCount < 0 || rowCount < 0
+                // 細工されたキャッシュの巨大な件数で List の事前確保がクラッシュしないよう、
+                // 残りバイト数で上限を抑える(1 行は最低 1 バイトなので、これ以上は続かない)。
+                // これで (int) キャストも安全になる。
+                || cwdCount > buf.Length - pos || rowCount > buf.Length - pos)
             {
                 return empty;
             }
@@ -1591,8 +1596,11 @@ public sealed class Stats
                        input, output, w5, w1, cacheRead);
     }
 
+    // TryGetInt64 は '.' や 'e' を含む数値リテラル(100.0 / 1e5)や int64 範囲外を弾いて 0 を返す
+    // ので、参照実装(整数以外は 0)と一致する。負のトークン数だけは明示的に 0 に丸め、
+    // Swift/C と挙動を揃える(負のコストを防ぐ)。
     private static long GetLong(JsonElement obj, string name)
-        => obj.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetInt64(out var v) ? v : 0;
+        => obj.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetInt64(out var v) && v >= 0 ? v : 0;
 
     // ---- 時刻（DateTimeOffset.TryParse は 1 行あたり数 µs かかるので使わない）----
 

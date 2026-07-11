@@ -31,6 +31,7 @@ import sys
 # 固定の擬似乱数（seed 依存の実装差を避けるため、乱数は一切使わず全て決め打ちにする）
 MODELS = [
     "claude-opus-4-8-20260101",   # 接頭辞一致で claude-opus-4-8 の単価に当たる
+    "claude-sonnet-5",            # sonnet-5 が sonnet 単価(3,15)で課金されることを検査
     "claude-sonnet-4-5",
     "claude-haiku-4-5",
     "claude-3-5-haiku",

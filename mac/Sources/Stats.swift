@@ -19,6 +19,7 @@ final class Stats {
         ("claude-opus-4-5", 5, 25),
         ("claude-opus-4-1", 15, 75),
         ("claude-opus-4-0", 15, 75),
+        ("claude-sonnet-5", 3, 15),
         ("claude-sonnet-4-6", 3, 15),
         ("claude-sonnet-4-5", 3, 15),
         ("claude-sonnet-4-0", 3, 15),
@@ -620,7 +621,10 @@ final class Stats {
                       let th = Stats.parseUInt64(Stats.slice(line, fr[5])),
                       let cwdCount = Stats.parseInt(Stats.slice(line, fr[6])),
                       let rowCount = Stats.parseInt(Stats.slice(line, fr[7])),
-                      cwdCount >= 0, rowCount >= 0
+                      cwdCount >= 0, rowCount >= 0,
+                      // 細工されたキャッシュの巨大な件数で reserveCapacity がクラッシュしないよう、
+                      // 残りバイト数で上限を抑える(1 行は最低 1 バイトなので、これ以上は続かない)。
+                      cwdCount <= buf.count - pos, rowCount <= buf.count - pos
                 else { return false }                // 壊れている: キャッシュ全体を捨てる
 
                 var cwds: [String] = []
@@ -1288,8 +1292,20 @@ final class Stats {
     }
 
     private static func getInt(_ obj: [String: Any], _ name: String) -> Int {
-        if let n = obj[name] as? NSNumber { return n.intValue }
-        return 0
+        guard let n = obj[name] as? NSNumber else { return 0 }
+        // JSON の bool は NSNumber になるが、トークン数としては無効(参照実装も除外)。
+        if CFGetTypeID(n) == CFBooleanGetTypeID() { return 0 }
+        // 浮動小数点として格納された値(100.0 / 1e5)は集計対象外にする。参照実装は
+        // JSON の整数以外を 0 とみなす(get_int = v if isinstance(v,int) else 0)ので、
+        // それに合わせる。旧実装は n.intValue で float を切り捨てて課金していた。
+        if CFNumberIsFloatType(n) { return 0 }
+        // トークン数として妥当なのは「0 以上・int64 に収まる整数」だけ。範囲外は 0 とみなす。
+        // 旧実装は intValue でこれを負に巻き戻して負のコストを生んでいた。飽和(Int.max)も
+        // 選べるが、それだと後段の合計がオーバーフローしてクラッシュするので、0 にする。
+        // C#(TryGetInt64)・C・参照実装も同じ判断で一致させている。
+        let d = n.doubleValue
+        if d < 0 || d >= 9.223372036854776e18 { return 0 }
+        return n.intValue
     }
 
     // ---- 時刻（Foundation の DateFormatter はスレッド安全でなく、かつ遅いので使わない）----

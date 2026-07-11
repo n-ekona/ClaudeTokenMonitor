@@ -59,6 +59,7 @@ static const Price DEFAULT_PRICING[] = {
     {"claude-opus-4-5", 5, 25},
     {"claude-opus-4-1", 15, 75},
     {"claude-opus-4-0", 15, 75},
+    {"claude-sonnet-5", 3, 15},
     {"claude-sonnet-4-6", 3, 15},
     {"claude-sonnet-4-5", 3, 15},
     {"claude-sonnet-4-0", 3, 15},
@@ -718,8 +719,19 @@ static char *extract_cwd(ParseCtx *ctx, const char *line, gsize len) {
 static gint64 get_int(JsonObject *obj, const char *name) {
     if (!json_object_has_member(obj, name)) return 0;
     JsonNode *n = json_object_get_member(obj, name);
-    if (JSON_NODE_HOLDS_VALUE(n)) return json_node_get_int(n);
-    return 0;
+    if (!JSON_NODE_HOLDS_VALUE(n)) return 0;
+    // 浮動小数点として格納された値(100.0 / 1e5)は集計対象外にする。参照実装は
+    // JSON の整数以外を 0 とみなすので、それに合わせる。json_node_get_int は
+    // double を int へ丸めて課金してしまうため、型を明示的に確認する。
+    if (json_node_get_value_type(n) != G_TYPE_INT64) return 0;
+    gint64 v = json_node_get_int(n);
+    // トークン数として妥当なのは「0 以上・int64 に収まる整数」だけ。
+    // json-glib は範囲外(例: 2^63)を INT64_MAX に飽和させるので、値だけ見ると正に
+    // 見えてしまう。そのまま合計するとオーバーフローするため、飽和値も 0 に落とす。
+    // Swift・C#・参照実装も同じ判断で一致させている。
+    if (v < 0) return 0;
+    if ((double)v >= 9.223372036854776e18) return 0;   // 2^63 以上(飽和)を弾く
+    return v;
 }
 
 static char *dup_or_null(const char *s) {
@@ -1280,7 +1292,11 @@ static void refold(Stats *s) {
                     update_canonical(s, fs->project, g_ptr_array_index(fs->cwds, j));
 
             if (!fs->rows || fs->rows->len == 0) continue;
-            Bucket *pb = get_bucket(s->by_project, fs->project);  // ファイル内で不変
+            // プロジェクトのバケットは dedup を勝ち抜いた最初の行まで生成を遅延する。
+            // ここで先に get_bucket すると、全行が重複で畳み落とされたファイルでも
+            // by_project に空(0 トークン)のエントリが残り、mac/C# が出さない幻の
+            // プロジェクト行が現れる。ファイル内で不変なのは変わらない。
+            Bucket *pb = NULL;
 
             for (guint j = 0; j < fs->rows->len; j++) {
                 const Row *r = &g_array_index(fs->rows, Row, j);
@@ -1288,6 +1304,7 @@ static void refold(Stats *s) {
                     if (g_hash_table_contains(seen, r->id)) continue;   // 先勝ち
                     g_hash_table_add(seen, r->id);
                 }
+                if (!pb) pb = get_bucket(s->by_project, fs->project);
 
                 double in_p, out_p;
                 price_for(s, r->model, &in_p, &out_p);
