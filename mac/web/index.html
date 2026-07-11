@@ -503,7 +503,7 @@
 </main>
 
 <script>
-const COLORS = ['#d97757','#6ba8d9','#5fb878','#c9a45c','#a978d9','#d96b9a','#5fc4c4','#9aa0aa'];
+let COLORS = ['#d97757','#6ba8d9','#5fb878','#c9a45c','#a978d9','#d96b9a','#5fc4c4','#9aa0aa'];
 let lastData = null;
 let intervalInitialized = false;
 
@@ -742,6 +742,47 @@ function rgbToHex(r,g,b){
 function mix(a, b, ratio){
   const A = hexToRgb(a), B = hexToRgb(b);
   return rgbToHex(A.r + (B.r - A.r) * ratio, A.g + (B.g - A.g) * ratio, A.b + (B.b - A.b) * ratio);
+}
+function hexToHsl(hex){
+  const { r, g, b } = hexToRgb(hex);
+  const rn = r/255, gn = g/255, bn = b/255;
+  const max = Math.max(rn,gn,bn), min = Math.min(rn,gn,bn);
+  const l = (max+min)/2;
+  let h = 0, s = 0;
+  const d = max - min;
+  if (d !== 0){
+    s = d / (1 - Math.abs(2*l - 1));
+    switch (max){
+      case rn: h = 60 * (((gn-bn)/d) % 6); break;
+      case gn: h = 60 * (((bn-rn)/d) + 2); break;
+      default: h = 60 * (((rn-gn)/d) + 4); break;
+    }
+  }
+  if (h < 0) h += 360;
+  return { h, s, l };
+}
+function hslToHex(h, s, l){
+  h = ((h % 360) + 360) % 360;
+  const c = (1 - Math.abs(2*l - 1)) * s;
+  const x = c * (1 - Math.abs((h/60) % 2 - 1));
+  const m = l - c/2;
+  let r = 0, g = 0, b = 0;
+  if      (h < 60)  { r = c; g = x; b = 0; }
+  else if (h < 120) { r = x; g = c; b = 0; }
+  else if (h < 180) { r = 0; g = c; b = x; }
+  else if (h < 240) { r = 0; g = x; b = c; }
+  else if (h < 300) { r = x; g = 0; b = c; }
+  else              { r = c; g = 0; b = x; }
+  return rgbToHex((r+m)*255, (g+m)*255, (b+m)*255);
+}
+// テーマの accent/accent2 の色相を起点に 45°間隔で8色を展開し、円グラフの配色をテーマごとに変える。
+function chartPalette(accent, accent2, base){
+  const a = hexToHsl(accent), b = hexToHsl(accent2);
+  const s = Math.min(0.78, Math.max(0.38, (a.s + b.s) / 2));
+  const l = base === 'light'
+    ? Math.min(0.55, Math.max(0.38, (a.l + b.l) / 2))
+    : Math.min(0.74, Math.max(0.55, (a.l + b.l) / 2));
+  return [0, 45, 90, 135, 180, 225, 270, 315].map((off) => hslToHex(a.h + off, s, l));
 }
 // プリセット 5 色 + base から 10 変数を導出。
 function deriveTheme(p){
@@ -1240,8 +1281,11 @@ function applyChartTheme(){
   const muted = cssVar('--muted'), line = cssVar('--line'),
         accent = cssVar('--accent'), accent2 = cssVar('--accent2'),
         panel = cssVar('--panel'), pipbg = cssVar('--pip-bg');
+  const base = document.documentElement.getAttribute('data-theme') || 'dark';
+  COLORS = chartPalette(accent, accent2, base);
   if (modelChart){
     modelChart.data.datasets[0].borderColor = panel;
+    modelChart.data.datasets[0].backgroundColor = COLORS;
     modelChart.update('none');
   }
   if (projectChart){
@@ -1260,8 +1304,19 @@ function applyChartTheme(){
     dailyChart.options.plugins.legend.labels.color = muted;
     dailyChart.update('none');
   }
-  if (pipDonut){ pipDonut.data.datasets[0].borderColor = pipbg; pipDonut.update('none'); }
+  if (pipDonut){
+    pipDonut.data.datasets[0].borderColor = pipbg;
+    pipDonut.data.datasets[0].backgroundColor = COLORS;
+    pipDonut.update('none');
+  }
   if (pipBars){ pipBars.data.datasets[0].backgroundColor = accent2; pipBars.update('none'); }
+  refreshModelColors();
+}
+// COLORS が変わった直後にモデル別凡例のスウォッチ色を合わせ直す。
+function refreshModelColors(){
+  if (!lastData) return;
+  document.getElementById('modelLegend').innerHTML = lastData.models.map((m,i) =>
+    `<span><i style="background:${COLORS[i%COLORS.length]}"></i>${esc(m.name)} (${compact(m.tokens)})</span>`).join('');
 }
 // チャートのデータセット名（凡例/ツールチップ）を言語へ追従。
 function applyChartI18n(){
@@ -1513,8 +1568,7 @@ function render(d){
   modelChart.data.labels = d.models.map(m => m.name);
   modelChart.data.datasets[0].data = d.models.map(m => m.tokens);
   modelChart.update();
-  document.getElementById('modelLegend').innerHTML = d.models.map((m,i) =>
-    `<span><i style="background:${COLORS[i%COLORS.length]}"></i>${esc(m.name)} (${compact(m.tokens)})</span>`).join('');
+  refreshModelColors();
 
   const projTop = d.projects.slice(0, 10);
   projectChart.data.labels = projTop.map(p => p.name);
