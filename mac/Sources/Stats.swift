@@ -60,7 +60,8 @@ final class Stats {
     struct ParsedFile {
         var rows: [Row] = []
         var cwds: [String] = []    // 出現順（updateCanonical は順序非依存なので順不同で可）
-        var consumed: Int = 0      // 完全行として消費したバイト数
+        var consumed: Int = 0      // このパースで消費したバイト数（追記読みでは追記分のみ）
+        var tailHash: UInt64 = 0   // ファイル先頭からの累計 consumed 直前 512B のハッシュ
     }
 
     var projectsDir: String
@@ -89,6 +90,7 @@ final class Stats {
     private var fileRows: [String: [Row]] = [:]
     private var fileCwds: [String: [String]] = [:]
     private var offsets: [String: Int] = [:]
+    private var fileTail: [String: UInt64] = [:]   // consumed 直前 512B のハッシュ（キャッシュ検証用）
 
     private let startedAt: String
 
@@ -104,8 +106,10 @@ final class Stats {
     private var scanFilesTotal = 0
     private var scanBytesDone = 0
     private var scanBytesTotal = 0
+    private var scanFromCache = false
     private let progressLock = NSLock()
     private var lastProgressPush = 0.0
+    private var lastCacheSave = 0.0
 
     private let isoOut: ISO8601DateFormatter
     private let dayFmt: DateFormatter
@@ -253,10 +257,10 @@ final class Stats {
         }
     }
 
-    // 全ファイルを読み直す（リセット）。
+    // 全ファイルを読み直す（リセット）。キャッシュは信用せず捨てる。
     func rescan() {
         timerQueue.async { [weak self] in
-            self?.fullScan()
+            self?.fullScan(useCache: false)
         }
     }
 
@@ -287,17 +291,33 @@ final class Stats {
         saveConfig()
     }
 
-    // タイマーを停止（ウィンドウ終了時に呼ぶ）。
+    // タイマーを停止し、キャッシュを書き出す（ウィンドウ終了時に呼ぶ）。
     func stop() {
         timer?.cancel()
         timer = nil
+        lock.lock()
+        let root = projectsDir
+        let files = filesOrder.compactMap { p -> FileEntry? in
+            var st = stat()
+            guard stat(p, &st) == 0 else { return nil }
+            let rel = p.hasPrefix(root + "/") ? String(p.dropFirst(root.count + 1)) : p
+            return FileEntry(path: p, rel: rel, size: Int(st.st_size),
+                             mtimeNs: Int64(st.st_mtimespec.tv_sec) * 1_000_000_000
+                                    + Int64(st.st_mtimespec.tv_nsec),
+                             sortKey: Stats.sortKey(relative: rel))
+        }
+        let text = files.isEmpty ? nil : cacheText(files: files)
+        lock.unlock()
+        if let text = text { writeCache(for: root, text: text) }
     }
 
     // ---- ファイル列挙 --------------------------------------------------------
 
     private struct FileEntry {
         let path: String
+        let rel: String        // projectsDir からの相対パス（キャッシュのキー）
         let size: Int
+        let mtimeNs: Int64
         let sortKey: [UInt8]   // (プロジェクトフォルダ, フォルダ内の相対パス) の UTF-8 バイト列
     }
 
@@ -318,20 +338,46 @@ final class Stats {
     //
     // Swift の String の < は Unicode 正規等価に基づく順序でコードポイント順ではないため、
     // C#/C/Python と一致させるには UTF-8 バイト列で比較する必要がある。
+    // FileManager.enumerator は 4,875 ファイルで 119ms かかる。これは 3 秒ごとのティックでも
+    // 毎回走るので、readdir(3) の直接呼び出しに置き換える。
     private func enumerateFiles() -> [FileEntry] {
         lock.lock()
         let root = projectsDir
         lock.unlock()
-        let fm = FileManager.default
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: root, isDirectory: &isDir), isDir.boolValue else { return [] }
-        guard let en = fm.enumerator(atPath: root) else { return [] }
+
         var out: [FileEntry] = []
-        for case let rel as String in en where rel.hasSuffix(".jsonl") {
-            let p = (root as NSString).appendingPathComponent(rel)
-            let size = (try? fm.attributesOfItem(atPath: p))
-                .flatMap { ($0[.size] as? NSNumber)?.intValue } ?? 0
-            out.append(FileEntry(path: p, size: size, sortKey: Stats.sortKey(relative: rel)))
+        var stack: [(dir: String, rel: String)] = [(root, "")]
+
+        while let (dir, rel) = stack.popLast() {
+            guard let dp = opendir(dir) else { continue }
+            defer { closedir(dp) }
+            while let ent = readdir(dp) {
+                var nameBuf = ent.pointee.d_name
+                let name = withUnsafeBytes(of: &nameBuf) { raw -> String in
+                    String(cString: raw.baseAddress!.assumingMemoryBound(to: CChar.self))
+                }
+                if name == "." || name == ".." { continue }
+
+                let child = dir + "/" + name
+                let childRel = rel.isEmpty ? name : rel + "/" + name
+
+                if ent.pointee.d_type == UInt8(DT_DIR) {
+                    stack.append((child, childRel))
+                    continue
+                }
+                // DT_UNKNOWN を返すファイルシステムがあるので、その場合は stat で確かめる。
+                // シンボリックリンクの先がディレクトリでも辿らない（ループを踏まないため）。
+                guard name.hasSuffix(".jsonl") else { continue }
+                var st = stat()
+                guard stat(child, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
+                out.append(FileEntry(
+                    path: child,
+                    rel: childRel,
+                    size: Int(st.st_size),
+                    mtimeNs: Int64(st.st_mtimespec.tv_sec) * 1_000_000_000
+                           + Int64(st.st_mtimespec.tv_nsec),
+                    sortKey: Stats.sortKey(relative: childRel)))
+            }
         }
         out.sort { $0.sortKey.lexicographicallyPrecedes($1.sortKey) }
         return out
@@ -354,35 +400,355 @@ final class Stats {
         return key
     }
 
+    // ---- 永続キャッシュ ------------------------------------------------------
+    //
+    // ファイル単位の「集計値」はキャッシュできない。寄与行の 63.5% がファイルを跨いだ
+    // 重複 ID なので、per-file の合計を足すと二重計上する。保存するのは合計ではなく、
+    // 身元(message.id)を持つ Row 列である。
+    //
+    // キャッシュは導出物であって真実の源ではない。スキーマ版・サイズ・mtime・末尾ハッシュの
+    // いずれかの検証に失敗したら黙って捨て、そのファイルを読み直す。
+    //
+    // 書式（3 言語で JSON パーサ無しに読み書きできるタブ区切り）:
+    //   #CTMR<TAB><schemaVersion>
+    //   F<TAB>relPath<TAB>size<TAB>mtimeNs<TAB>consumed<TAB>tailHash<TAB>cwdCount<TAB>rowCount
+    //   C<TAB>cwd                                                   (cwdCount 行)
+    //   R<TAB>id<TAB>model<TAB>ts<TAB>in<TAB>out<TAB>cw5<TAB>cw1<TAB>cread   (rowCount 行)
+    // `\` `\t` `\n` `\r` はエスケープする。nil は `\N`（実データからは生成されえない）。
+    private static let cacheSchemaVersion = 1
+
+    private struct CacheEntry {
+        let size: Int
+        let mtimeNs: Int64
+        let consumed: Int
+        let tailHash: UInt64
+        let cwds: [String]
+        let rows: [Row]
+    }
+
+    private static func fnv1a64(_ bytes: UnsafeBufferPointer<UInt8>) -> UInt64 {
+        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        for b in bytes {
+            h ^= UInt64(b)
+            h = h &* 0x0000_0100_0000_01b3
+        }
+        return h
+    }
+
+    private static func fnv1a64(_ s: String) -> UInt64 {
+        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        for b in s.utf8 {
+            h ^= UInt64(b)
+            h = h &* 0x0000_0100_0000_01b3
+        }
+        return h
+    }
+
+    // consumed 直前の最大 512 バイトのハッシュ。サイズと mtime が同じまま中身を
+    // 書き換えられた場合や、追記だと思った前半が実は書き換わっていた場合を検知する。
+    private static func tailHash(path: String, consumed: Int) -> UInt64 {
+        if consumed <= 0 { return 0 }
+        guard let fh = FileHandle(forReadingAtPath: path) else { return 0 }
+        defer { try? fh.close() }
+        let n = min(512, consumed)
+        do { try fh.seek(toOffset: UInt64(consumed - n)) } catch { return 0 }
+        guard let d = try? fh.read(upToCount: n), d.count == n else { return 0 }
+        return d.withUnsafeBytes { raw in fnv1a64(raw.bindMemory(to: UInt8.self)) }
+    }
+
+    private func cacheFilePath(for dir: String) -> String {
+        let base = (configPath as NSString).deletingLastPathComponent
+        let key = String(format: "%016llx", Stats.fnv1a64(dir))
+        return ((base as NSString).appendingPathComponent("cache") as NSString)
+            .appendingPathComponent("\(key).txt")
+    }
+
+    private static func escape(_ s: String?) -> String {
+        guard let s = s else { return "\\N" }
+        var out = ""
+        out.reserveCapacity(s.utf8.count + 2)
+        for c in s.unicodeScalars {
+            switch c {
+            case "\\": out += "\\\\"
+            case "\t": out += "\\t"
+            case "\n": out += "\\n"
+            case "\r": out += "\\r"
+            default: out.unicodeScalars.append(c)
+            }
+        }
+        return out
+    }
+
+    private static func unescape(_ s: String) -> String? {
+        if s == "\\N" { return nil }
+        if !s.contains("\\") { return s }
+        var out = ""
+        out.reserveCapacity(s.count)
+        var it = s.unicodeScalars.makeIterator()
+        while let c = it.next() {
+            if c != "\\" { out.unicodeScalars.append(c); continue }
+            guard let n = it.next() else { break }
+            switch n {
+            case "\\": out += "\\"
+            case "t": out += "\t"
+            case "n": out += "\n"
+            case "r": out += "\r"
+            default: out.unicodeScalars.append(n)
+            }
+        }
+        return out
+    }
+
+    // 16MB を String に起こして split すると 630ms かかる（Substring を 18 万個作る）。
+    // 生バイトのまま行とフィールドに切る。
+    private static func fieldRanges(_ line: UnsafeBufferPointer<UInt8>, into out: inout [Range<Int>]) {
+        out.removeAll(keepingCapacity: true)
+        var s = 0
+        for i in 0..<line.count where line[i] == 0x09 {
+            out.append(s..<i)
+            s = i + 1
+        }
+        out.append(s..<line.count)
+    }
+
+    private static func slice(_ line: UnsafeBufferPointer<UInt8>, _ r: Range<Int>) -> UnsafeBufferPointer<UInt8> {
+        UnsafeBufferPointer(rebasing: line[r])
+    }
+
+    private static func parseInt(_ b: UnsafeBufferPointer<UInt8>) -> Int? {
+        if b.isEmpty { return nil }
+        var v = 0
+        var neg = false
+        var i = 0
+        if b[0] == 0x2d { neg = true; i = 1 }
+        if i >= b.count { return nil }
+        while i < b.count {
+            let c = b[i]
+            guard c >= 0x30, c <= 0x39 else { return nil }
+            v = v * 10 + Int(c - 0x30)
+            i += 1
+        }
+        return neg ? -v : v
+    }
+
+    private static func parseUInt64(_ b: UnsafeBufferPointer<UInt8>) -> UInt64? {
+        if b.isEmpty { return nil }
+        var v: UInt64 = 0
+        for c in b {
+            guard c >= 0x30, c <= 0x39 else { return nil }
+            v = v &* 10 &+ UInt64(c - 0x30)
+        }
+        return v
+    }
+
+    // `\N` は nil。それ以外はエスケープを戻した文字列。
+    private static func text(_ b: UnsafeBufferPointer<UInt8>) -> String? {
+        if b.count == 2, b[0] == 0x5c, b[1] == 0x4e { return nil }
+        let s = String(decoding: b, as: UTF8.self)
+        return s.contains("\\") ? unescape(s) : s
+    }
+
+    private func loadCache(for dir: String) -> [String: CacheEntry] {
+        let path = cacheFilePath(for: dir)
+        guard let data = FileManager.default.contents(atPath: path), data.count > 8 else { return [:] }
+
+        var out: [String: CacheEntry] = [:]
+        // モデル名は数種類しかないので intern して 15 万回の String 生成を避ける。
+        var modelPool: [String: String] = [:]
+
+        let valid = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+            let buf = raw.bindMemory(to: UInt8.self)
+            var pos = 0
+            var fr: [Range<Int>] = []
+            fr.reserveCapacity(12)
+
+            func nextLine() -> UnsafeBufferPointer<UInt8>? {
+                if pos >= buf.count { return nil }
+                let nl = Stats.findByte(buf, 0x0a, from: pos) ?? buf.count
+                let line = Stats.slice(buf, pos..<nl)
+                pos = nl + 1
+                return line
+            }
+
+            guard let header = nextLine() else { return false }
+            Stats.fieldRanges(header, into: &fr)
+            guard fr.count >= 2,
+                  Stats.text(Stats.slice(header, fr[0])) == "#CTMR",
+                  Stats.parseInt(Stats.slice(header, fr[1])) == Stats.cacheSchemaVersion
+            else { return false }
+
+            while let line = nextLine() {
+                if line.isEmpty { continue }          // 末尾の改行が生む空行
+                Stats.fieldRanges(line, into: &fr)
+                guard fr.count >= 8, line[fr[0].lowerBound] == 0x46,   // 'F'
+                      let rel = Stats.text(Stats.slice(line, fr[1])),
+                      let size = Stats.parseInt(Stats.slice(line, fr[2])),
+                      let mtime = Stats.parseInt(Stats.slice(line, fr[3])),
+                      let consumed = Stats.parseInt(Stats.slice(line, fr[4])),
+                      let th = Stats.parseUInt64(Stats.slice(line, fr[5])),
+                      let cwdCount = Stats.parseInt(Stats.slice(line, fr[6])),
+                      let rowCount = Stats.parseInt(Stats.slice(line, fr[7])),
+                      cwdCount >= 0, rowCount >= 0
+                else { return false }                // 壊れている: キャッシュ全体を捨てる
+
+                var cwds: [String] = []
+                cwds.reserveCapacity(cwdCount)
+                for _ in 0..<cwdCount {
+                    guard let cl = nextLine() else { return false }
+                    Stats.fieldRanges(cl, into: &fr)
+                    guard fr.count >= 2, cl[fr[0].lowerBound] == 0x43,   // 'C'
+                          let v = Stats.text(Stats.slice(cl, fr[1])) else { return false }
+                    cwds.append(v)
+                }
+
+                var rows: [Row] = []
+                rows.reserveCapacity(rowCount)
+                for _ in 0..<rowCount {
+                    guard let rl = nextLine() else { return false }
+                    Stats.fieldRanges(rl, into: &fr)
+                    guard fr.count >= 9, rl[fr[0].lowerBound] == 0x52,   // 'R'
+                          let rawModel = Stats.text(Stats.slice(rl, fr[2])),
+                          let inp = Stats.parseInt(Stats.slice(rl, fr[4])),
+                          let outp = Stats.parseInt(Stats.slice(rl, fr[5])),
+                          let w5 = Stats.parseInt(Stats.slice(rl, fr[6])),
+                          let w1 = Stats.parseInt(Stats.slice(rl, fr[7])),
+                          let cr = Stats.parseInt(Stats.slice(rl, fr[8]))
+                    else { return false }
+                    let model: String
+                    if let m = modelPool[rawModel] { model = m }
+                    else { modelPool[rawModel] = rawModel; model = rawModel }
+                    let ts = Stats.text(Stats.slice(rl, fr[3]))
+                    rows.append(Row(id: Stats.text(Stats.slice(rl, fr[1])),
+                                    model: model,
+                                    ts: ts,
+                                    epoch: ts.flatMap { Stats.parseEpoch($0) } ?? Double.nan,
+                                    input: inp, output: outp, cw5: w5, cw1: w1, cread: cr))
+                }
+
+                out[rel] = CacheEntry(size: size, mtimeNs: Int64(mtime), consumed: consumed,
+                                      tailHash: th, cwds: cwds, rows: rows)
+            }
+            return true
+        }
+        return valid ? out : [:]
+    }
+
+    // lock 下で呼ぶ（fileRows/fileCwds/offsets を読むため）。書き出しは lock の外で行う。
+    private func cacheText(files: [FileEntry]) -> String {
+        var out = "#CTMR\t\(Stats.cacheSchemaVersion)\n"
+        out.reserveCapacity(1 << 24)
+        for f in files {
+            guard let consumed = offsets[f.path] else { continue }
+            let cwds = fileCwds[f.path] ?? []
+            let rows = fileRows[f.path] ?? []
+            let th = fileTail[f.path] ?? 0
+            out += "F\t\(Stats.escape(f.rel))\t\(f.size)\t\(f.mtimeNs)\t\(consumed)\t\(th)\t\(cwds.count)\t\(rows.count)\n"
+            for c in cwds { out += "C\t\(Stats.escape(c))\n" }
+            for r in rows {
+                out += "R\t\(Stats.escape(r.id))\t\(Stats.escape(r.model))\t\(Stats.escape(r.ts))"
+                out += "\t\(r.input)\t\(r.output)\t\(r.cw5)\t\(r.cw1)\t\(r.cread)\n"
+            }
+        }
+        return out
+    }
+
+    private func writeCache(for dir: String, text: String) {
+        let path = cacheFilePath(for: dir)
+        let cacheDir = (path as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: cacheDir, withIntermediateDirectories: true)
+        // 一時ファイル + アトミック置換。書き込み失敗は致命的ではない（次回フルスキャンに落ちるだけ）。
+        try? Data(text.utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
+        lastCacheSave = Date().timeIntervalSince1970
+    }
+
     // ---- スキャン ------------------------------------------------------------
 
     // timerQueue 上でのみ呼ぶ。UI スレッドからは決して呼ばない。
     // パースを並列に回し、集計状態は最後にまとめて差し替える（途中でゼロを表示しない）。
-    private func fullScan() {
+    // CTM_PROFILE=1 で各段の所要時間を stderr に出す（起動時間の回帰を測るため）。
+    private static let profiling = ProcessInfo.processInfo.environment["CTM_PROFILE"] == "1"
+    private static func mark(_ label: String, _ since: Double) -> Double {
+        let now = Date().timeIntervalSince1970
+        if profiling {
+            FileHandle.standardError.write(
+                String(format: "[prof] %-14s %6.1f ms\n", (label as NSString).utf8String!, (now - since) * 1000)
+                    .data(using: .utf8)!)
+        }
+        return now
+    }
+
+    private func fullScan(useCache: Bool = true) {
+        var t = Date().timeIntervalSince1970
+        lock.lock()
+        let root = projectsDir
+        lock.unlock()
+
         let files = enumerateFiles()
-        let bytesTotal = files.reduce(0) { $0 + $1.size }
+        t = Stats.mark("enumerate", t)
+        let cache = useCache ? loadCache(for: root) : [:]
+        t = Stats.mark("loadCache", t)
+
+        // 各ファイルの扱いを決める。キャッシュが (size, mtime, 末尾ハッシュ) すべてで
+        // 一致すれば読まない。伸びているだけなら追記分だけ読む。それ以外は読み直す。
+        let reuse = 0, append = 1, full = 2
+        var plan = [Int](repeating: full, count: files.count)
+        var entry = [CacheEntry?](repeating: nil, count: files.count)
+        var work: [(fileIdx: Int, offset: Int, bytes: Int)] = []
+        var workIdx = [Int](repeating: -1, count: files.count)
+
+        for (i, f) in files.enumerated() {
+            if let c = cache[f.rel] {
+                // サイズと mtime(ナノ秒)が一致すれば変化なしとみなし、ファイルを開かない。
+                // 4,875 ファイルを毎回開いて末尾を読むのは、ウォーム起動では割に合わない。
+                if c.size == f.size && c.mtimeNs == f.mtimeNs {
+                    plan[i] = reuse
+                    entry[i] = c
+                    continue
+                }
+                // 伸びている場合だけ、前半が書き換わっていないことを末尾ハッシュで確認してから
+                // 追記分を読む。ここは mtime が必ず変わっているので mtime では判定できない。
+                if f.size > c.consumed,
+                   Stats.tailHash(path: f.path, consumed: c.consumed) == c.tailHash {
+                    plan[i] = append
+                    entry[i] = c
+                    workIdx[i] = work.count
+                    work.append((i, c.consumed, f.size - c.consumed))
+                    continue
+                }
+            }
+            plan[i] = full
+            workIdx[i] = work.count
+            work.append((i, 0, f.size))
+        }
+
+        t = Stats.mark("plan", t)
+
+        let reuseCount = plan.filter { $0 == reuse }.count
+        let bytesToParse = work.reduce(0) { $0 + $1.bytes }
 
         lock.lock()
         scanning = true
         scanFilesDone = 0
-        scanFilesTotal = files.count
+        scanFilesTotal = work.count
         scanBytesDone = 0
-        scanBytesTotal = bytesTotal
+        scanBytesTotal = bytesToParse
+        scanFromCache = reuseCount > 0
         lock.unlock()
         pushProgress(force: true)
 
-        var results = [ParsedFile?](repeating: nil, count: files.count)
-        if !files.isEmpty {
+        var results = [ParsedFile?](repeating: nil, count: work.count)
+        if !work.isEmpty {
             let counterLock = NSLock()
             var doneFiles = 0
             var doneBytes = 0
             results.withUnsafeMutableBufferPointer { buf in
-                DispatchQueue.concurrentPerform(iterations: files.count) { i in
-                    buf[i] = Stats.parseFile(path: files[i].path, offset: 0)
+                DispatchQueue.concurrentPerform(iterations: work.count) { w in
+                    let job = work[w]
+                    buf[w] = Stats.parseFile(path: files[job.fileIdx].path, offset: job.offset)
 
                     counterLock.lock()
                     doneFiles += 1
-                    doneBytes += files[i].size
+                    doneBytes += job.bytes
                     let df = doneFiles, db = doneBytes
                     counterLock.unlock()
 
@@ -395,21 +761,67 @@ final class Stats {
             }
         }
 
+        t = Stats.mark("parse", t)
+
         lock.lock()
         filesOrder = files.map { $0.path }
         fileRows.removeAll(keepingCapacity: true)
         fileCwds.removeAll(keepingCapacity: true)
         offsets.removeAll(keepingCapacity: true)
+        fileTail.removeAll(keepingCapacity: true)
+        // 4,875 件を入れる辞書を空から育てると再ハッシュだけで 130ms 溶ける。
+        fileRows.reserveCapacity(files.count)
+        fileCwds.reserveCapacity(files.count)
+        offsets.reserveCapacity(files.count)
+        fileTail.reserveCapacity(files.count)
+
         for (i, f) in files.enumerated() {
-            guard let pf = results[i] else { continue }
-            fileRows[f.path] = pf.rows
-            if !pf.cwds.isEmpty { fileCwds[f.path] = pf.cwds }
-            offsets[f.path] = pf.consumed
+            switch plan[i] {
+            case reuse:
+                guard let c = entry[i] else { continue }
+                fileRows[f.path] = c.rows
+                if !c.cwds.isEmpty { fileCwds[f.path] = c.cwds }
+                offsets[f.path] = c.consumed
+                fileTail[f.path] = c.tailHash
+
+            case append:
+                guard let c = entry[i] else { continue }
+                var rows = c.rows
+                var cwds = c.cwds
+                var consumed = c.consumed
+                var th = c.tailHash
+                if workIdx[i] >= 0, let pf = results[workIdx[i]] {
+                    rows.append(contentsOf: pf.rows)
+                    for cw in pf.cwds where !cwds.contains(cw) { cwds.append(cw) }
+                    consumed += pf.consumed
+                    th = pf.tailHash
+                }
+                fileRows[f.path] = rows
+                if !cwds.isEmpty { fileCwds[f.path] = cwds }
+                offsets[f.path] = consumed
+                fileTail[f.path] = th
+
+            default:
+                guard workIdx[i] >= 0, let pf = results[workIdx[i]] else { continue }
+                fileRows[f.path] = pf.rows
+                if !pf.cwds.isEmpty { fileCwds[f.path] = pf.cwds }
+                offsets[f.path] = pf.consumed
+                fileTail[f.path] = pf.tailHash
+            }
         }
+
+        t = Stats.mark("commit", t)
         refold()
+        t = Stats.mark("refold", t)
         scanning = false
+        // キャッシュに反映すべき変化があるときだけ書き戻す。
+        let dirty = !work.isEmpty || cache.count != files.count
+        let text = dirty ? cacheText(files: files) : nil
         lock.unlock()
+
         onChanged?()
+        if let text = text { writeCache(for: root, text: text) }
+        _ = Stats.mark("saveCache", t)
     }
 
     // 追記・新規・削除のあったファイルだけを読み直し、変化があれば畳み込みし直す。
@@ -455,11 +867,17 @@ final class Stats {
                 fileRows[w.entry.path] = pf.rows
                 fileCwds[w.entry.path] = pf.cwds
                 offsets[w.entry.path] = pf.consumed
+                fileTail[w.entry.path] = pf.tailHash
                 changed = true
             } else if pf.consumed > 0 {
                 fileRows[w.entry.path, default: []].append(contentsOf: pf.rows)
-                if !pf.cwds.isEmpty { fileCwds[w.entry.path, default: []].append(contentsOf: pf.cwds) }
+                if !pf.cwds.isEmpty {
+                    var cwds = fileCwds[w.entry.path] ?? []
+                    for cw in pf.cwds where !cwds.contains(cw) { cwds.append(cw) }
+                    fileCwds[w.entry.path] = cwds
+                }
                 offsets[w.entry.path] = w.offset + pf.consumed
+                fileTail[w.entry.path] = pf.tailHash
                 changed = true
             }
         }
@@ -470,6 +888,7 @@ final class Stats {
                 offsets.removeValue(forKey: p)
                 fileRows.removeValue(forKey: p)
                 fileCwds.removeValue(forKey: p)
+                fileTail.removeValue(forKey: p)
             }
             filesOrder = order
         }
@@ -477,7 +896,16 @@ final class Stats {
         // 先勝ち dedup の勝者が変わりうるので、変化があれば正準順序で畳み込み直す。
         // これにより、起動しっぱなしのアプリの数値が起動直後のフルスキャンと必ず一致する。
         if changed { refold() }
+
+        // キャッシュの書き戻しは 30 秒に 1 回まで。コーディング中は数秒ごとに数行増えるだけ
+        // なので、そのたびに十数 MB を書き直す意味はない。
+        let now = Date().timeIntervalSince1970
+        let due = changed && (now - lastCacheSave >= 30)
+        let text = due ? cacheText(files: files) : nil
+        let root = projectsDir
         lock.unlock()
+
+        if let text = text { writeCache(for: root, text: text) }
 
         // 変化の有無に関わらず毎ティック通知（UI のハートビート＆相対時刻更新のため）。
         // 同一スナップショットの再描画は web 側で抑止する。
@@ -509,6 +937,13 @@ final class Stats {
         lastActivity = nil
         lastActivityEpoch = -Double.infinity
 
+        var offCache: [Int: Int] = [:]        // 15 分バケット -> GMT オフセット秒
+        var dayKeyCache: [Int: String] = [:]  // ローカル日通し番号 -> "yyyy-MM-dd"
+
+        var totalRows = 0
+        for rows in fileRows.values { totalRows += rows.count }
+        seenIds.reserveCapacity(totalRows)
+
         for path in filesOrder {
             let project = projectName(from: path)
 
@@ -538,8 +973,15 @@ final class Stats {
                         lastActivityEpoch = r.epoch
                         lastActivity = r.ts
                     }
-                    applyKey(&byDay, Stats.localDayKey(r.epoch),
-                             r.input, r.output, r.cw5, r.cw1, r.cread, cost)
+                    let di = Stats.localDayIndex(r.epoch, &offCache)
+                    let key: String
+                    if let k = dayKeyCache[di] {
+                        key = k
+                    } else {
+                        key = Stats.dayKeyString(di)
+                        dayKeyCache[di] = key
+                    }
+                    applyKey(&byDay, key, r.input, r.output, r.cw5, r.cw1, r.cread, cost)
                 }
             }
         }
@@ -607,6 +1049,9 @@ final class Stats {
         // 不正な UTF-8 が U+FFFD(3 バイト)に化けるとオフセットが実データを飛び越え、
         // 以後そのファイルへの追記を永久に取りこぼしていた。
         pf.consumed = max(0, totalRead - carry.count)
+        // 次回の検証用に、ファイル先頭から数えた消費位置の直前 512B をハッシュしておく
+        // （ワーカ内で済ませる。畳み込み側でやると 4,875 回のファイルオープンが直列に並ぶ）。
+        pf.tailHash = tailHash(path: path, consumed: offset + pf.consumed)
         return pf
     }
 
@@ -776,19 +1221,27 @@ final class Stats {
         return (y + (m <= 2 ? 1 : 0), m, d)
     }
 
-    // UTC エポック秒 -> ローカル日付キー "yyyy-MM-dd"。
-    // DateFormatter(timeZone: .current, "yyyy-MM-dd") と同じ結果になる。DST は
-    // secondsFromGMT(for:) がその瞬間の実効オフセットを返すので正しく扱われる。
-    private static func localDayKey(_ epoch: Double) -> String {
-        let date = Date(timeIntervalSince1970: epoch)
-        let off = TimeZone.current.secondsFromGMT(for: date)
-        let local = epoch + Double(off)
-        let dayIndex = Int((local / 86400).rounded(.down))
+    // UTC エポック秒 -> ローカル日付の通し番号（1970-01-01 を 0 とする）。
+    // DST は secondsFromGMT(for:) がその瞬間の実効オフセットを返すので正しく扱われる。
+    // オフセットは 15 分バケットで memo する（実在する UTC オフセットも DST の切替時刻も
+    // 15 分の倍数なので、バケット内でオフセットが変わることはない）。
+    private static func localDayIndex(_ epoch: Double, _ offCache: inout [Int: Int]) -> Int {
+        let bucket = Int((epoch / 900).rounded(.down))
+        let off: Int
+        if let o = offCache[bucket] {
+            off = o
+        } else {
+            off = TimeZone.current.secondsFromGMT(for: Date(timeIntervalSince1970: epoch))
+            offCache[bucket] = off
+        }
+        return Int(((epoch + Double(off)) / 86400).rounded(.down))
+    }
+
+    // ローカル日付の通し番号 -> "yyyy-MM-dd"。String(format:) は 1 回 1〜2µs かかるので、
+    // 15 万行ぶん呼ぶと refold の大半を占める。日付は高々 371 種類しかないので memo する。
+    private static func dayKeyString(_ dayIndex: Int) -> String {
         let (y, m, d) = civilFromDays(dayIndex)
-        var s = ""
-        s.reserveCapacity(10)
-        s += String(format: "%04d-%02d-%02d", y, m, d)
-        return s
+        return String(format: "%04d-%02d-%02d", y, m, d)
     }
 
     // ---- プロジェクト識別 ----------------------------------------------------
@@ -860,10 +1313,10 @@ final class Stats {
         b.messages += 1
     }
 
+    // subscript(_:default:) の modify アクセサで in-place 更新する。`map[key] ?? Bucket()`
+    // からの再代入は 1 行あたり 2 回ハッシュを引くので、15 万行では効いてくる。
     private func applyKey(_ map: inout [String: Bucket], _ key: String, _ input: Int, _ output: Int, _ w5: Int, _ w1: Int, _ cacheRead: Int, _ cost: Double) {
-        var b = map[key] ?? Bucket()
-        apply(&b, input, output, w5, w1, cacheRead, cost)
-        map[key] = b
+        apply(&map[key, default: Bucket()], input, output, w5, w1, cacheRead, cost)
     }
 
     private func addBucket(_ acc: inout Bucket, _ b: Bucket) {
@@ -906,7 +1359,7 @@ final class Stats {
                 "filesTotal": scanFilesTotal,
                 "bytesDone": scanBytesDone,
                 "bytesTotal": scanBytesTotal,
-                "fromCache": false,
+                "fromCache": scanFromCache,
             ] as [String: Any],
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: snap, options: []),
