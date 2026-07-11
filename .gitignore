@@ -31,3 +31,7 @@ HANDOFF.md
 CLAUDE.md
 OVERVIEW.md
 docs/superpowers/
+
+# Python
+__pycache__/
+*.pyc
