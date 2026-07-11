@@ -2,7 +2,7 @@
 
 このプロジェクトの変更点を記録する。書式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に従い、バージョンは [セマンティック バージョニング](https://semver.org/lang/ja/) に従う。
 
-## [Unreleased]
+## [2.2.0] — 2026-07-11
 
 起動時間を作り直した。トランスクリプトが 1.5GB を超える環境では、集計が終わるまで 30 秒近くウィンドウが固まっていた。集計をバックグラウンドへ移し、パースの対象を必要な行だけに絞り、解析済みの行をディスクに保存して次回以降は読み直さないようにした。実測で 29.6 秒から、初回 1.7 秒、2 回目以降 0.3 秒になった。あわせて、料金表に Claude Sonnet 5 が無く Opus 相当で課金していた誤りなど、集計の正しさに関わる不具合をいくつか直した。
 
@@ -111,7 +111,7 @@ Windows ネイティブ版（.NET 9 + WebView2）の初回リリース。`~/.cla
 
 - Windows ネイティブアプリ本体と、GitHub Actions によるリリース/ビルドのワークフロー。
 
-[Unreleased]: https://github.com/n-ekona/ClaudeTokenMonitor/compare/v2.1.0...HEAD
+[2.2.0]: https://github.com/n-ekona/ClaudeTokenMonitor/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/n-ekona/ClaudeTokenMonitor/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/n-ekona/ClaudeTokenMonitor/compare/v1.3.0...v2.0.0
 [1.3.0]: https://github.com/n-ekona/ClaudeTokenMonitor/compare/v1.2.0...v1.3.0
