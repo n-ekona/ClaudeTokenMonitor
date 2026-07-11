@@ -10,6 +10,7 @@
 #include <limits.h>
 #include <unistd.h>
 #include <string.h>
+#include <stdio.h>   // fputs / fputc / fflush（--dump-snapshot の UTF-8 生出力用）
 
 #include "stats.h"
 
@@ -321,7 +322,11 @@ int main(int argc, char **argv) {
         Stats *st = stats_new();
         stats_scan_once(st);
         char *json = stats_snapshot_json(st);
-        g_print("%s\n", json);
+        // g_print は GLib のプリントハンドラを通り、非 UTF-8 ロケールでは stdout の文字集合へ
+        // 変換して日本語などを '?' に潰す。JSON は UTF-8 の生バイトで出す(parity_check は UTF-8 前提)。
+        fputs(json, stdout);
+        fputc('\n', stdout);
+        fflush(stdout);
         g_free(json);
         stats_free(st);
         return 0;

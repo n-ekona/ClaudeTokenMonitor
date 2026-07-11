@@ -87,9 +87,13 @@ def main():
     if len(sys.argv) < 2:
         print("usage: gen_test_corpus.py <outdir>", file=sys.stderr)
         return 2
-    out = os.path.abspath(sys.argv[1])
-    projects = os.path.join(out, "projects")
-    live = os.path.join(out, "live")
+    # パスは全プラットフォームで forward-slash に統一する。cwd は jsonl にそのまま書かれ、
+    # 集計側は POSIX の `/` 区切りで basename を取る。os.path.join だと Windows で `\` が
+    # 混ざり、3 版と参照実装で separator の扱いが割れて数値がずれる。os.makedirs / open /
+    # os.path.isdir は Windows でも forward-slash を受け付けるので、生成も検査も `/` で通せる。
+    out = os.path.abspath(sys.argv[1]).replace(os.sep, "/")
+    projects = out + "/projects"
+    live = out + "/live"
     if os.path.exists(out):
         shutil.rmtree(out)
     os.makedirs(projects)
@@ -97,13 +101,13 @@ def main():
 
     # ghost-fold 用: 「今も存在する」プロジェクトの実ディレクトリ
     for name in ("alpha", "worktree-host", "unicode-プロジェクト"):
-        os.makedirs(os.path.join(live, name), exist_ok=True)
+        os.makedirs(live + "/" + name, exist_ok=True)
 
-    cwd_alpha = os.path.join(live, "alpha")
+    cwd_alpha = live + "/alpha"
     cwd_alpha_old = "/nonexistent/old/alpha"          # 消滅済み = ghost
     cwd_alpha_old2 = "/nonexistent/older/alpha"       # 消滅済み = ghost
-    cwd_host = os.path.join(live, "worktree-host")
-    cwd_uni = os.path.join(live, "unicode-プロジェクト")
+    cwd_host = live + "/worktree-host"
+    cwd_uni = live + "/unicode-プロジェクト"
 
     def enc(p):
         import re
