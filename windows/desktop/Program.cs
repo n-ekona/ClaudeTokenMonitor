@@ -40,9 +40,29 @@ internal static class Program
     [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
 
+    // WinExe はコンソールを持たないので、--dump-snapshot を端末から実行したときに
+    // 標準出力が親のコンソールへ流れるようにする。
+    private const int ATTACH_PARENT_PROCESS = -1;
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern bool AttachConsole(int processId);
+
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
+        // パリティ検証用: GUI を起動せず、集計 snapshot を標準出力に吐いて終了する。
+        // scripts/parity_check.py が 3 版と参照実装 scripts/ref_merge.py の出力を突き合わせる。
+        // 監視対象は CLAUDE_PROJECTS_DIR / config.json に従う（Stats がすでに解決している）。
+        if (Array.IndexOf(args, "--dump-snapshot") >= 0)
+        {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+            var dumpStats = new Stats();
+            dumpStats.ScanOnce();
+            Console.Out.Write(dumpStats.SnapshotJson());
+            Console.Out.Flush();
+            return;
+        }
+
         var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
 
         var win = new Window
@@ -82,7 +102,8 @@ internal static class Program
 
         var stats = new Stats();
 
-        // 閉じる際はタイマーを止める（終了時の Dispatcher シャットダウンと Timer コールバックの競合を防ぐ）
+        // 閉じる際はタイマーを止め、キャッシュを書き出す（次回起動をウォームにする）。
+        // 終了時の Dispatcher シャットダウンと Timer コールバックの競合も防ぐ。
         win.Closing += (_, _) => stats.Stop();
 
         win.Loaded += async (_, _) =>
@@ -346,6 +367,9 @@ internal static class Program
             };
 
             core.Navigate("https://tokenmonitor.local/index.html");
+            // スキャンは Stats 内の専用ワーカスレッドで走る。Start() は即座に返るので、
+            // ここで UI スレッドが塞がることはない（以前は 1.5GB の全走査を同期実行していて、
+            // その間ウィンドウが「応答なし」になり閉じることもできなかった）。
             stats.Start();
 
             void Push()

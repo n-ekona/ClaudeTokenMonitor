@@ -38,9 +38,15 @@ static void push_snapshot(App *app) {
     g_free(json);
 }
 
+// stats の集計が更新された（スキャン完了・進捗・単価変更）。メインスレッドから呼ばれる。
+static void on_stats_changed(gpointer data) {
+    push_snapshot((App *)data);
+}
+
 static gboolean tick_cb(gpointer data) {
     App *app = data;
-    stats_tick(app->stats);
+    stats_tick(app->stats);   // 列挙とパースはワーカで走る（即座に戻る）
+    // 変化の有無に関わらず毎ティック通知（UI のハートビート＆相対時刻更新のため）。
     push_snapshot(app);
     return G_SOURCE_CONTINUE;
 }
@@ -259,7 +265,9 @@ static void on_load_changed(WebKitWebView *web, WebKitLoadEvent ev, gpointer dat
     if (ev != WEBKIT_LOAD_FINISHED) return;
     if (!app->initialized) {
         app->initialized = TRUE;
-        stats_full_scan(app->stats);
+        // スキャンはワーカスレッドで走らせる。ここで同期実行すると GTK メインループが
+        // 止まり、ウィンドウは再描画も入力も受け付けないまま凍る（旧実装の症状）。
+        stats_start_scan(app->stats);
         schedule_timer(app);
     }
     push_snapshot(app);
@@ -306,10 +314,24 @@ static void set_window_icon(GtkWindow *win) {
 }
 
 int main(int argc, char **argv) {
+    // パリティ検証用: GUI を起動せず、集計 snapshot を標準出力に吐いて終了する。
+    // scripts/parity_check.py が 3 版と参照実装 scripts/ref_merge.py の出力を突き合わせる。
+    for (int i = 1; i < argc; i++) {
+        if (g_strcmp0(argv[i], "--dump-snapshot") != 0) continue;
+        Stats *st = stats_new();
+        stats_scan_once(st);
+        char *json = stats_snapshot_json(st);
+        g_print("%s\n", json);
+        g_free(json);
+        stats_free(st);
+        return 0;
+    }
+
     gtk_init(&argc, &argv);
 
     App *app = g_new0(App, 1);
     app->stats = stats_new();
+    stats_set_changed_cb(app->stats, on_stats_changed, app);
 
     WebKitUserContentManager *ucm = webkit_user_content_manager_new();
     webkit_user_content_manager_register_script_message_handler(ucm, "tokenmonitor");
@@ -342,6 +364,8 @@ int main(int argc, char **argv) {
     gtk_main();
 
     if (app->timeout_id) g_source_remove(app->timeout_id);
+    app->web = NULL;               // 以降 push_snapshot は何もしない
+    stats_stop(app->stats);        // ワーカを回収し、キャッシュを書き出す
     stats_free(app->stats);
     g_free(app);
     return 0;

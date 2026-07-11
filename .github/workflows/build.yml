@@ -28,6 +28,26 @@ jobs:
       - name: Build
         run: dotnet build -c Release --no-restore
 
+      # 集計結果が参照実装 scripts/ref_merge.py と 1 ビットも違わないことを確かめる。
+      # 3 版がそれぞれ同じ参照と一致すれば、3 版どうしも一致する。
+      - name: Parity vs reference implementation
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: |
+          python scripts/gen_test_corpus.py synth
+          $env:CLAUDE_PROJECTS_DIR = "$PWD/synth/projects"
+          python scripts/ref_merge.py --snapshot > ref.json
+
+          $exe = "windows/desktop/bin/Release/net9.0-windows/ClaudeTokenMonitor.exe"
+          Remove-Item -Recurse -Force "$env:LOCALAPPDATA/ClaudeTokenMonitor/cache" -ErrorAction SilentlyContinue
+
+          Start-Process -FilePath $exe -ArgumentList "--dump-snapshot" -NoNewWindow -Wait -RedirectStandardOutput cold.json
+          python scripts/parity_check.py cold.json ref.json
+
+          # 2 回目はキャッシュから復元される経路を通る。同じ数値でなければならない。
+          Start-Process -FilePath $exe -ArgumentList "--dump-snapshot" -NoNewWindow -Wait -RedirectStandardOutput warm.json
+          python scripts/parity_check.py warm.json ref.json
+
   # ---- macOS (Swift + WKWebView, universal) ----
   macos:
     runs-on: macos-latest
@@ -41,6 +61,23 @@ jobs:
       - name: Verify architectures
         run: lipo -archs mac/dist/ClaudeTokenMonitor.app/Contents/MacOS/ClaudeTokenMonitor
 
+      - name: Parity vs reference implementation
+        run: |
+          set -eu
+          python3 scripts/gen_test_corpus.py synth
+          export CLAUDE_PROJECTS_DIR="$PWD/synth/projects"
+          python3 scripts/ref_merge.py --snapshot > ref.json
+
+          APP=mac/dist/ClaudeTokenMonitor.app/Contents/MacOS/ClaudeTokenMonitor
+          rm -rf "$HOME/Library/Application Support/ClaudeTokenMonitor/cache"
+
+          "$APP" --dump-snapshot > cold.json
+          python3 scripts/parity_check.py cold.json ref.json
+
+          # 2 回目はキャッシュから復元される経路を通る。同じ数値でなければならない。
+          "$APP" --dump-snapshot > warm.json
+          python3 scripts/parity_check.py warm.json ref.json
+
   # ---- Linux (C + GTK3 + WebKitGTK) — CI は ubuntu でビルド確認 ----
   linux:
     runs-on: ubuntu-latest
@@ -51,7 +88,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            git ca-certificates build-essential pkg-config \
+            git ca-certificates build-essential pkg-config python3 \
             libgtk-3-dev libwebkit2gtk-4.1-dev libjson-glib-dev
 
       - uses: actions/checkout@v4
@@ -59,3 +96,21 @@ jobs:
       - name: Build
         run: ./build.sh
         working-directory: linux
+
+      - name: Parity vs reference implementation
+        run: |
+          set -eu
+          python3 scripts/gen_test_corpus.py synth
+          export CLAUDE_PROJECTS_DIR="$PWD/synth/projects"
+          python3 scripts/ref_merge.py --snapshot > ref.json
+
+          BIN=linux/tokenmonitor
+          rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/ClaudeTokenMonitor/cache"
+
+          # --dump-snapshot は GTK を起動しない（CI にディスプレイは無い）
+          "$BIN" --dump-snapshot > cold.json
+          python3 scripts/parity_check.py cold.json ref.json
+
+          # 2 回目はキャッシュから復元される経路を通る。同じ数値でなければならない。
+          "$BIN" --dump-snapshot > warm.json
+          python3 scripts/parity_check.py warm.json ref.json
