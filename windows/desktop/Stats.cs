@@ -104,11 +104,30 @@ public sealed class Stats
     private double _lastActivityEpoch = double.NegativeInfinity;
 
     // ---- 正本となる事実（これだけが取り込みで更新される）----
+
+    // ファイルの同一性。Size/MtimeNs は「その内容を読んだときに観測した値」でなければならない。
+    // 終了時に stat し直した値を古い行データと組にして書くと、次回起動で (size, mtime) が
+    // 一致してしまい、古い行を再利用してトークンを静かに失う。
+    private readonly struct FileState
+    {
+        public readonly string Rel;
+        public readonly long Size;      // 読んだ時点で観測したサイズ
+        public readonly long MtimeNs;   // 読んだ時点で観測した mtime
+        public readonly long Consumed;  // 完全行として消費したバイト数
+        public readonly ulong TailHash; // Consumed 直前 512B のハッシュ
+
+        public FileState(string rel, long size, long mtimeNs, long consumed, ulong tailHash)
+        {
+            Rel = rel; Size = size; MtimeNs = mtimeNs; Consumed = consumed; TailHash = tailHash;
+        }
+    }
+
     private List<string> _filesOrder = new();                        // 正準順序のファイルパス
-    private readonly Dictionary<string, List<Row>> _fileRows = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, List<string>> _fileCwds = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, long> _offsets = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, ulong> _fileTail = new(StringComparer.Ordinal); // consumed 直前 512B のハッシュ
+    // 取り込みで既存の List を破壊的に書き換えてはならない（追記も新しい List を作って差し替える）。
+    // これで CacheSnapshot の浅いコピーが不変になり、キャッシュ組み立てを _lock の外へ出せる。
+    private Dictionary<string, List<Row>> _fileRows = new(StringComparer.Ordinal);
+    private Dictionary<string, List<string>> _fileCwds = new(StringComparer.Ordinal);
+    private Dictionary<string, FileState> _fileState = new(StringComparer.Ordinal);
 
     private readonly string _startedAt = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
 
@@ -136,8 +155,10 @@ public sealed class Stats
     public Stats()
     {
         _homeDir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        _defaultProjectsDir = Environment.GetEnvironmentVariable("CLAUDE_PROJECTS_DIR")
-            ?? Path.Combine(_homeDir, ".claude", "projects");
+        var envDir = Environment.GetEnvironmentVariable("CLAUDE_PROJECTS_DIR");
+        _defaultProjectsDir = !string.IsNullOrEmpty(envDir)
+            ? envDir
+            : Path.Combine(_homeDir, ".claude", "projects");
 
         var ms = Environment.GetEnvironmentVariable("REFRESH_INTERVAL_MS");
         _intervalMs = int.TryParse(ms, out var v) ? Math.Clamp(v, 500, 600000) : 3000;
@@ -161,7 +182,12 @@ public sealed class Stats
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object) return;
 
-            if (root.TryGetProperty("projectsDir", out var pd) && pd.ValueKind == JsonValueKind.String)
+            // CLAUDE_PROJECTS_DIR が指定されているときは config.json で上書きしない。
+            // 上書きすると、パリティ検証が意図したディレクトリではなく実データを見てしまい、
+            // 「一致した」という結果自体が無意味になる。
+            var envDir = Environment.GetEnvironmentVariable("CLAUDE_PROJECTS_DIR");
+            if (string.IsNullOrEmpty(envDir)
+                && root.TryGetProperty("projectsDir", out var pd) && pd.ValueKind == JsonValueKind.String)
             {
                 var s = pd.GetString();
                 if (!string.IsNullOrWhiteSpace(s)) ProjectsDir = s;
@@ -347,6 +373,11 @@ public sealed class Stats
     }
 
     // タイマーを停止し、キャッシュを書き出す（ウィンドウ終了時に呼ぶ）。
+    //
+    // ここで stat をやり直してはならない。終了時に観測した新しい (size, mtime) を、最後の
+    // ティック時点の古い行データと組にして書くと、次回起動の再利用判定 (size, mtime が一致)
+    // が通ってしまい、最後のティック以降に追記された分を永久に読まなくなる。書き出すのは
+    // 「そのファイルを読んだときに観測した値」だけである。
     public void Stop()
     {
         _interval?.Dispose();
@@ -354,19 +385,13 @@ public sealed class Stats
         try { _jobs.CompleteAdding(); } catch { /* 二重呼び出し */ }
 
         string root;
-        string? text;
+        CacheSnapshot? snap;
         lock (_lock)
         {
             root = ProjectsDir;
-            var files = new List<FileEntry>();
-            foreach (var p in _filesOrder)
-            {
-                var e = StatFile(p, root);
-                if (e != null) files.Add(e);
-            }
-            text = files.Count == 0 ? null : CacheText(files);
+            snap = _filesOrder.Count == 0 ? null : Snapshot();
         }
-        if (text != null) WriteCache(root, text);
+        if (snap != null) WriteCache(root, CacheText(snap));   // 組み立ては _lock の外
     }
 
     // ---- ファイル列挙 --------------------------------------------------------
@@ -387,18 +412,6 @@ public sealed class Stats
 
     private static long MtimeNs(FileSystemInfo f)
         => (f.LastWriteTimeUtc.Ticks - DateTime.UnixEpoch.Ticks) * 100;
-
-    private FileEntry? StatFile(string path, string root)
-    {
-        try
-        {
-            var fi = new FileInfo(path);
-            if (!fi.Exists) return null;
-            var rel = RelativeTo(root, path);
-            return new FileEntry(path, rel, fi.Length, MtimeNs(fi), SortKey(rel));
-        }
-        catch { return null; }
-    }
 
     // root からの相対パスを '/' 区切りで返す（キャッシュのキーと走査順キーの基準）。
     private static string RelativeTo(string root, string path)
@@ -447,6 +460,10 @@ public sealed class Stats
             foreach (var e in entries)
             {
                 var childRel = rel.Length == 0 ? e.Name : rel + "/" + e.Name;
+                // ここに readdir(3) の d_type 相当の落とし穴は無い。Windows の Win32 列挙は常に
+                // 属性を返し、Unix の .NET も d_type が DT_UNKNOWN/DT_LNK のときは内部で stat に
+                // 落ちて種別を確定させる。つまり DirectoryInfo かどうかの判定は信用してよく、
+                // mac 版のような stat フォールバックを自前で足す必要はない。
                 if (e is DirectoryInfo d)
                 {
                     // シンボリックリンクの先がディレクトリでも辿らない（ループを踏まないため）。
@@ -626,6 +643,10 @@ public sealed class Stats
         return n;
     }
 
+    // 壊れた/細工されたキャッシュに巨大な数値が入っていても、黙って別の値に化けてはならない。
+    // C# の既定は unchecked なので `v * 10 + d` は静かに折り返す。折り返した size/consumed を
+    // 「正しい」と信じると、読むべき範囲を取り違えて金額が狂う。桁あふれを検出して false を
+    // 返し、キャッシュ全体を捨ててフルスキャンに落ちる。
     private static bool ParseLong(ReadOnlySpan<byte> b, out long value)
     {
         value = 0;
@@ -639,7 +660,9 @@ public sealed class Stats
         {
             byte c = b[i];
             if (c < 0x30 || c > 0x39) return false;
-            v = v * 10 + (c - 0x30);
+            int d = c - 0x30;
+            if (v > (long.MaxValue - d) / 10) return false;   // 桁あふれ
+            v = v * 10 + d;
         }
         value = neg ? -v : v;
         return true;
@@ -653,7 +676,9 @@ public sealed class Stats
         foreach (var c in b)
         {
             if (c < 0x30 || c > 0x39) return false;
-            v = v * 10 + (ulong)(c - 0x30);
+            ulong d = (ulong)(c - 0x30);
+            if (v > (ulong.MaxValue - d) / 10) return false;  // 桁あふれ
+            v = v * 10 + d;
         }
         value = v;
         return true;
@@ -780,24 +805,52 @@ public sealed class Stats
         return outMap;
     }
 
-    // _lock 下で呼ぶ（_fileRows/_fileCwds/_offsets を読むため）。書き出しは _lock の外で行う。
-    private string CacheText(List<FileEntry> files)
+    // 書き出す内容を _lock 下でコピーする。16MB のテキスト組み立ては _lock の外でやる。
+    // _lock 下でやると SnapshotJson がその間ずっと待たされ、UI が 300ms 級で固まる。
+    //
+    // 辞書は浅くコピーするだけでよい。取り込みは既存の List を破壊的に書き換えず、追記でも
+    // 新しい List を作って差し替えるので、コピーした参照の指す中身は以後変化しない
+    // （Swift 版の配列/辞書が COW 値型であることに対応する規律）。
+    private sealed class CacheSnapshot
+    {
+        public readonly List<string> Order;
+        public readonly Dictionary<string, FileState> State;
+        public readonly Dictionary<string, List<Row>> Rows;
+        public readonly Dictionary<string, List<string>> Cwds;
+
+        public CacheSnapshot(List<string> order,
+                             Dictionary<string, FileState> state,
+                             Dictionary<string, List<Row>> rows,
+                             Dictionary<string, List<string>> cwds)
+        {
+            Order = order; State = state; Rows = rows; Cwds = cwds;
+        }
+    }
+
+    // _lock 下で呼ぶ。
+    private CacheSnapshot Snapshot() => new(
+        _filesOrder,
+        new Dictionary<string, FileState>(_fileState, StringComparer.Ordinal),
+        new Dictionary<string, List<Row>>(_fileRows, StringComparer.Ordinal),
+        new Dictionary<string, List<string>>(_fileCwds, StringComparer.Ordinal));
+
+    // _lock の外で呼ぶ。
+    private static string CacheText(CacheSnapshot s)
     {
         var sb = new StringBuilder(1 << 24);
         sb.Append("#CTMR\t").Append(CacheSchemaVersion).Append('\n');
-        foreach (var f in files)
+        foreach (var path in s.Order)
         {
-            if (!_offsets.TryGetValue(f.Path, out var consumed)) continue;
-            var cwds = _fileCwds.TryGetValue(f.Path, out var cs) ? cs : null;
-            var rows = _fileRows.TryGetValue(f.Path, out var rs) ? rs : null;
-            var th = _fileTail.TryGetValue(f.Path, out var t) ? t : 0UL;
+            if (!s.State.TryGetValue(path, out var st)) continue;
+            var cwds = s.Cwds.TryGetValue(path, out var cs) ? cs : null;
+            var rows = s.Rows.TryGetValue(path, out var rs) ? rs : null;
 
             sb.Append("F\t");
-            AppendEscaped(sb, f.Rel);
-            sb.Append('\t').Append(f.Size)
-              .Append('\t').Append(f.MtimeNs)
-              .Append('\t').Append(consumed)
-              .Append('\t').Append(th)
+            AppendEscaped(sb, st.Rel);
+            sb.Append('\t').Append(st.Size)
+              .Append('\t').Append(st.MtimeNs)
+              .Append('\t').Append(st.Consumed)
+              .Append('\t').Append(st.TailHash)
               .Append('\t').Append(cwds?.Count ?? 0)
               .Append('\t').Append(rows?.Count ?? 0)
               .Append('\n');
@@ -866,6 +919,52 @@ public sealed class Stats
 
     private const int Reuse = 0, Append = 1, Full = 2;
 
+    // 既知の状態（キャッシュ or メモリ）。
+    private readonly struct Known
+    {
+        public readonly long Size;
+        public readonly long MtimeNs;
+        public readonly long Consumed;
+        public readonly ulong TailHash;
+
+        public Known(long size, long mtimeNs, long consumed, ulong tailHash)
+        {
+            Size = size; MtimeNs = mtimeNs; Consumed = consumed; TailHash = tailHash;
+        }
+    }
+
+    // 既知の状態と現在の (size, mtime) から読み方を決める。FullScan と Tick で同じ規則を使う。
+    //
+    //   Reuse : (size, mtime) が一致 = 変化なし。ファイルを開かない。
+    //   Append: 伸びている。前半が書き換わっていないことを末尾ハッシュで確認して追記分だけ読む。
+    //   Full  : それ以外（縮んだ・同サイズで中身が変わった・未知）。0 から読み直す。
+    //
+    // 同サイズのまま中身が書き換えられた場合、mtime は必ず変わるので Reuse には入らず、
+    // f.Size > Consumed も成り立たない（Consumed == Size）ので Append にも入らず、Full になる。
+    // size しか見ずに mtime を見ないと、この書き換えを永久に取りこぼす。
+    private static int PlanFor(FileEntry f, in Known? known, out long from)
+    {
+        from = 0;
+        if (known == null) return Full;
+        var k = known.Value;
+        if (k.Size == f.Size && k.MtimeNs == f.MtimeNs) return Reuse;
+        if (f.Size > k.Consumed && TailHash(f.Path, k.Consumed) == k.TailHash)
+        {
+            from = k.Consumed;
+            return Append;
+        }
+        return Full;
+    }
+
+    // 監視対象がディレクトリとして見えるか。ネットワークボリュームや、UI から指定したパスが
+    // 一時的に見えなくなることがある。そのとき列挙は空を返すが、それを「全部消えた」と解釈して
+    // 集計とキャッシュを捨ててはならない。
+    private static bool ProjectsDirIsReadable(string root)
+    {
+        try { return Directory.Exists(root); }
+        catch { return false; }
+    }
+
     // ワーカ上でのみ呼ぶ。UI スレッドからは決して呼ばない。
     // パースを並列に回し、集計状態は最後にまとめて差し替える（途中でゼロを表示しない）。
     private void FullScan(bool useCache = true)
@@ -874,13 +973,18 @@ public sealed class Stats
         string root;
         lock (_lock) { root = ProjectsDir; }
 
+        if (!ProjectsDirIsReadable(root))
+        {
+            lock (_lock) { _scanning = false; }
+            Changed?.Invoke();
+            return;
+        }
+
         var files = EnumerateFiles();
         t = Mark("enumerate", t);
         var cache = useCache ? LoadCache(root) : new Dictionary<string, CacheEntry>(StringComparer.Ordinal);
         t = Mark("loadCache", t);
 
-        // 各ファイルの扱いを決める。キャッシュが (size, mtime, 末尾ハッシュ) すべてで
-        // 一致すれば読まない。伸びているだけなら追記分だけ読む。それ以外は読み直す。
         var plan = new int[files.Count];
         var entry = new CacheEntry?[files.Count];
         var work = new List<(int fileIdx, long offset, long bytes)>();
@@ -890,30 +994,27 @@ public sealed class Stats
         for (int i = 0; i < files.Count; i++)
         {
             var f = files[i];
-            if (cache.TryGetValue(f.Rel, out var c))
+            Known? known = cache.TryGetValue(f.Rel, out var c)
+                ? new Known(c.Size, c.MtimeNs, c.Consumed, c.TailHash)
+                : null;
+            switch (PlanFor(f, known, out var from))
             {
-                // サイズと mtime が一致すれば変化なしとみなし、ファイルを開かない。
-                // 4,875 ファイルを毎回開いて末尾を読むのは、ウォーム起動では割に合わない。
-                if (c.Size == f.Size && c.MtimeNs == f.MtimeNs)
-                {
+                case Reuse:
                     plan[i] = Reuse;
                     entry[i] = c;
-                    continue;
-                }
-                // 伸びている場合だけ、前半が書き換わっていないことを末尾ハッシュで確認してから
-                // 追記分を読む。ここは mtime が必ず変わっているので mtime では判定できない。
-                if (f.Size > c.Consumed && TailHash(f.Path, c.Consumed) == c.TailHash)
-                {
+                    break;
+                case Append:
                     plan[i] = Append;
                     entry[i] = c;
                     workIdx[i] = work.Count;
-                    work.Add((i, c.Consumed, f.Size - c.Consumed));
-                    continue;
-                }
+                    work.Add((i, from, f.Size - from));
+                    break;
+                default:
+                    plan[i] = Full;
+                    workIdx[i] = work.Count;
+                    work.Add((i, 0, f.Size));
+                    break;
             }
-            plan[i] = Full;
-            workIdx[i] = work.Count;
-            work.Add((i, 0, f.Size));
         }
 
         t = Mark("plan", t);
@@ -957,20 +1058,18 @@ public sealed class Stats
 
         t = Mark("parse", t);
 
-        string cacheOut;
+        CacheSnapshot? snap;
         lock (_lock)
         {
             _filesOrder = files.Select(f => f.Path).ToList();
-            _fileRows.Clear();
-            _fileCwds.Clear();
-            _offsets.Clear();
-            _fileTail.Clear();
             // 4,875 件を入れる辞書を空から育てると再ハッシュだけで 130ms 溶ける。
-            _fileRows.EnsureCapacity(files.Count);
-            _fileCwds.EnsureCapacity(files.Count);
-            _offsets.EnsureCapacity(files.Count);
-            _fileTail.EnsureCapacity(files.Count);
+            _fileRows = new Dictionary<string, List<Row>>(files.Count, StringComparer.Ordinal);
+            _fileCwds = new Dictionary<string, List<string>>(files.Count, StringComparer.Ordinal);
+            _fileState = new Dictionary<string, FileState>(files.Count, StringComparer.Ordinal);
 
+            // (size, mtime) は「その内容を読んだときに観測した値」を記録する。Reuse のファイルは
+            // 「今の (size, mtime) がキャッシュのそれと一致した」ことが判定条件なので、今回の
+            // 列挙値をそのまま持たせてよい。
             for (int i = 0; i < files.Count; i++)
             {
                 var f = files[i];
@@ -982,8 +1081,7 @@ public sealed class Stats
                         if (c == null) continue;
                         _fileRows[f.Path] = c.Rows;
                         if (c.Cwds.Count > 0) _fileCwds[f.Path] = c.Cwds;
-                        _offsets[f.Path] = c.Consumed;
-                        _fileTail[f.Path] = c.TailHash;
+                        _fileState[f.Path] = new FileState(f.Rel, f.Size, f.MtimeNs, c.Consumed, c.TailHash);
                         break;
                     }
                     case Append:
@@ -997,7 +1095,7 @@ public sealed class Stats
                         var pf = workIdx[i] >= 0 ? results[workIdx[i]] : null;
                         if (pf != null)
                         {
-                            rows.AddRange(pf.Rows);
+                            rows.AddRange(pf.Rows);     // c は今回のスキャン限りのローカル。共有していない。
                             foreach (var cw in pf.Cwds)
                                 if (!cwds.Contains(cw)) cwds.Add(cw);
                             consumed += pf.Consumed;
@@ -1005,8 +1103,7 @@ public sealed class Stats
                         }
                         _fileRows[f.Path] = rows;
                         if (cwds.Count > 0) _fileCwds[f.Path] = cwds;
-                        _offsets[f.Path] = consumed;
-                        _fileTail[f.Path] = th;
+                        _fileState[f.Path] = new FileState(f.Rel, f.Size, f.MtimeNs, consumed, th);
                         break;
                     }
                     default:
@@ -1015,8 +1112,7 @@ public sealed class Stats
                         if (pf == null) continue;
                         _fileRows[f.Path] = pf.Rows;
                         if (pf.Cwds.Count > 0) _fileCwds[f.Path] = pf.Cwds;
-                        _offsets[f.Path] = pf.Consumed;
-                        _fileTail[f.Path] = pf.TailHash;
+                        _fileState[f.Path] = new FileState(f.Rel, f.Size, f.MtimeNs, pf.Consumed, pf.TailHash);
                         break;
                     }
                 }
@@ -1028,11 +1124,11 @@ public sealed class Stats
             _scanning = false;
             // キャッシュに反映すべき変化があるときだけ書き戻す。
             bool dirty = work.Count > 0 || cache.Count != files.Count;
-            cacheOut = dirty ? CacheText(files) : "";
+            snap = dirty ? Snapshot() : null;
         }
 
         Changed?.Invoke();
-        if (cacheOut.Length > 0) WriteCache(root, cacheOut);
+        if (snap != null) WriteCache(root, CacheText(snap));   // 組み立ては _lock の外
         Mark("saveCache", t);
     }
 
@@ -1040,32 +1136,48 @@ public sealed class Stats
     // 何も変わっていなければ stat スイープだけで終わる。
     private void Tick()
     {
+        string root;
+        lock (_lock) { root = ProjectsDir; }
+
+        // 監視対象が一時的に見えないだけのときに、集計とキャッシュを捨ててはならない。
+        if (!ProjectsDirIsReadable(root))
+        {
+            Changed?.Invoke();
+            return;
+        }
+
         var files = EnumerateFiles();
         var order = files.Select(f => f.Path).ToList();
 
-        Dictionary<string, long> known;
+        Dictionary<string, FileState> known;
         bool orderChanged;
         lock (_lock)
         {
-            known = new Dictionary<string, long>(_offsets, StringComparer.Ordinal);
+            known = new Dictionary<string, FileState>(_fileState, StringComparer.Ordinal);
             orderChanged = !_filesOrder.SequenceEqual(order, StringComparer.Ordinal);
         }
 
-        // 追記(append) と 作り直し(replace) を分ける
+        // FullScan と同じ規則で読み方を決める。size だけを見て mtime を見ないと、
+        // 同サイズのまま中身が書き換えられたファイルが永久に見えなくなる。
         var work = new List<(FileEntry entry, long offset, bool replace)>();
         foreach (var f in files)
         {
-            if (!known.TryGetValue(f.Path, out var off)) { work.Add((f, 0, true)); continue; } // 新規
-            if (f.Size < off) work.Add((f, 0, true));           // 縮んだ = 作り直し
-            else if (f.Size > off) work.Add((f, off, false));   // 追記
+            Known? k = known.TryGetValue(f.Path, out var st)
+                ? new Known(st.Size, st.MtimeNs, st.Consumed, st.TailHash)
+                : null;
+            switch (PlanFor(f, k, out var from))
+            {
+                case Reuse: break;
+                case Append: work.Add((f, from, false)); break;
+                default: work.Add((f, 0, true)); break;
+            }
         }
 
         var results = new ParsedFile?[work.Count];
         if (work.Count > 0)
             Parallel.For(0, work.Count, i => results[i] = ParseFile(work[i].entry.Path, work[i].offset));
 
-        string cacheOut;
-        string root;
+        CacheSnapshot? snap;
         lock (_lock)
         {
             bool changed = orderChanged;
@@ -1073,35 +1185,34 @@ public sealed class Stats
             {
                 var pf = results[i];
                 if (pf == null) continue;
-                var w = work[i];
-                if (w.replace)
+                var f = work[i].entry;
+                if (work[i].replace)
                 {
-                    _fileRows[w.entry.Path] = pf.Rows;
-                    _fileCwds[w.entry.Path] = pf.Cwds;
-                    _offsets[w.entry.Path] = pf.Consumed;
-                    _fileTail[w.entry.Path] = pf.TailHash;
+                    _fileRows[f.Path] = pf.Rows;
+                    _fileCwds[f.Path] = pf.Cwds;
+                    _fileState[f.Path] = new FileState(f.Rel, f.Size, f.MtimeNs, pf.Consumed, pf.TailHash);
                     changed = true;
                 }
-                else if (pf.Consumed > 0)
+                else
                 {
-                    if (!_fileRows.TryGetValue(w.entry.Path, out var rows))
-                    {
-                        rows = new List<Row>();
-                        _fileRows[w.entry.Path] = rows;
-                    }
+                    // 既存の List を破壊的に書き換えず、新しい List に差し替える。CacheSnapshot が
+                    // 浅いコピーで済むのはこの規律のおかげ（_lock の外でキャッシュを組み立てられる）。
+                    var old = _fileRows.TryGetValue(f.Path, out var rs) ? rs : null;
+                    var rows = new List<Row>((old?.Count ?? 0) + pf.Rows.Count);
+                    if (old != null) rows.AddRange(old);
                     rows.AddRange(pf.Rows);
+                    _fileRows[f.Path] = rows;
+
                     if (pf.Cwds.Count > 0)
                     {
-                        if (!_fileCwds.TryGetValue(w.entry.Path, out var cwds))
-                        {
-                            cwds = new List<string>();
-                            _fileCwds[w.entry.Path] = cwds;
-                        }
+                        var oldC = _fileCwds.TryGetValue(f.Path, out var cs) ? cs : null;
+                        var cwds = oldC != null ? new List<string>(oldC) : new List<string>();
                         foreach (var cw in pf.Cwds)
                             if (!cwds.Contains(cw)) cwds.Add(cw);
+                        _fileCwds[f.Path] = cwds;
                     }
-                    _offsets[w.entry.Path] = w.offset + pf.Consumed;
-                    _fileTail[w.entry.Path] = pf.TailHash;
+                    _fileState[f.Path] = new FileState(f.Rel, f.Size, f.MtimeNs,
+                                                       work[i].offset + pf.Consumed, pf.TailHash);
                     changed = true;
                 }
             }
@@ -1110,12 +1221,11 @@ public sealed class Stats
             if (orderChanged)
             {
                 var live = new HashSet<string>(order, StringComparer.Ordinal);
-                foreach (var p in _offsets.Keys.Where(p => !live.Contains(p)).ToList())
+                foreach (var p in _fileState.Keys.Where(p => !live.Contains(p)).ToList())
                 {
-                    _offsets.Remove(p);
+                    _fileState.Remove(p);
                     _fileRows.Remove(p);
                     _fileCwds.Remove(p);
-                    _fileTail.Remove(p);
                 }
                 _filesOrder = order;
             }
@@ -1128,11 +1238,10 @@ public sealed class Stats
             // キャッシュの書き戻しは 30 秒に 1 回まで。コーディング中は数秒ごとに数行増えるだけ
             // なので、そのたびに十数 MB を書き直す意味はない。
             bool due = changed && (Now() - _lastCacheSave >= 30);
-            cacheOut = due ? CacheText(files) : "";
-            root = ProjectsDir;
+            snap = due ? Snapshot() : null;
         }
 
-        if (cacheOut.Length > 0) WriteCache(root, cacheOut);
+        if (snap != null) WriteCache(root, CacheText(snap));   // 組み立ては _lock の外
 
         // 変化の有無に関わらず毎ティック通知（UI のハートビート＆相対時刻更新のため）。
         // 同一スナップショットの再描画は web 側で抑止する。
@@ -1282,7 +1391,20 @@ public sealed class Stats
                 }
             }
 
-            // 完全行(最後の改行まで)のバイト数 = 読んだ総量 - 末尾の未完行。
+            // 末尾が改行で終わっていないファイル。クラッシュしたセッションは「完全な 1 行だけ書いて
+            // 改行を書けずに死んだ」状態を残す。それを常に捨てると、そのメッセージは永久に失われる。
+            //
+            // 完全な JSON オブジェクトとして読めるなら 1 行として処理し、消費位置もそこまで進める。
+            // 読めなければ書きかけとみなして次回へ持ち越す（書きかけの JSON はまず妥当にならない）。
+            // 直後に書き手が改行と次の行を追記した場合、次回はその改行から読み始めることになり、
+            // 空行として無視されるだけなので二重計上は起きない。
+            if (carryLen > 0 && IsJsonObjectLine(carry, 0, carryLen))
+            {
+                ProcessLineBytes(carry, 0, carryLen, pf);
+                carryLen = 0;
+            }
+
+            // 完全行のバイト数 = 読んだ総量 - 持ち越した未完行。
             // 旧実装はここでデコード後の文字列を再エンコードした長さを使っていたため、
             // 不正な UTF-8 が U+FFFD(3 バイト)に化けるとオフセットが実データを飛び越え、
             // 以後そのファイルへの追記を永久に取りこぼしていた。
@@ -1414,6 +1536,23 @@ public sealed class Stats
 
     private static bool IsJsonSpace(byte b) => b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d;
 
+    // 改行で終わっていない末尾の行が、完全な JSON オブジェクトとして読めるか。
+    private static bool IsJsonObjectLine(byte[] buf, int start, int len)
+    {
+        bool hasContent = false;
+        foreach (var b in buf.AsSpan(start, len))
+        {
+            if (!IsJsonSpace(b)) { hasContent = true; break; }
+        }
+        if (!hasContent) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(new ReadOnlyMemory<byte>(buf, start, len));
+            return doc.RootElement.ValueKind == JsonValueKind.Object;
+        }
+        catch { return false; }
+    }
+
     // パース済みの 1 行から、集計に必要な事実だけを抜き出す。コストはここでは計算しない。
     private static Row? ExtractRow(JsonElement root)
     {
@@ -1483,6 +1622,11 @@ public sealed class Stats
         if (y < 0 || mo < 0 || d < 0 || h < 0 || mi < 0 || se < 0) return double.NaN;
         if (s[4] != '-' || s[7] != '-' || (s[10] != 'T' && s[10] != ' ')
             || s[13] != ':' || s[16] != ':') return double.NaN;
+
+        // 値域を検査する。壊れた 1 行の timestamp("9999-99-99T99:99:99Z" など)が
+        // lastActivity を乗っ取り、日別グラフに幻の日を作るのを防ぐ。
+        if (y < 1970 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31
+            || h > 23 || mi > 59 || se > 60) return double.NaN;   // 60 は閏秒
 
         int i = 19;
         double frac = 0;

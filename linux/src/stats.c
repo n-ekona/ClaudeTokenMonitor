@@ -97,7 +97,11 @@ typedef struct {
 
 // ファイル単位の状態。s->files の要素であり、ワーカの成果物でもある。
 // （ワーカが作って所有権ごとメインスレッドへ渡す。共有はしない。）
-enum { PLAN_FULL = 0, PLAN_APPEND, PLAN_REUSE, PLAN_KEEP };
+//
+// size / mtime_ns は「その内容を読んだときに観測した値」でなければならない。読まずに
+// stat し直した新しい値を古い行データと組にして記録すると、次回起動の再利用判定
+// (size, mtime が一致) が通ってしまい、その間に追記された分を永久に読まなくなる。
+enum { PLAN_FULL = 0, PLAN_APPEND, PLAN_REUSE };
 
 typedef struct {
     char *path;          // 絶対パス
@@ -105,13 +109,14 @@ typedef struct {
     char *project;       // rel の先頭要素（プロジェクトフォルダ名）
     guint8 *skey;        // 正準順ソート鍵: フォルダ + 0x00 + 残り
     gsize skey_len;
-    gint64 size, mtime_ns;
+    gint64 size, mtime_ns;   // 内容を読んだ時点で観測した値
     gint64 consumed;     // 先頭から数えて処理済みのバイト数
     guint64 tail_hash;   // consumed 直前 512B の FNV-1a-64
     GArray *rows;        // Row
     GPtrArray *cwds;     // char*（出現順。update_canonical は順序非依存なので順不同で可）
     int plan;            // 内部用（ワーカ→メインの受け渡し中のみ意味を持つ）
     gint64 base;         // append の起点オフセット
+    gboolean failed;     // 開けなかった: 状態を記録しない（読めていない値でキャッシュを汚さない）
 } FileState;
 
 struct _Stats {
@@ -248,6 +253,11 @@ static double parse_epoch(const char *b, gsize len) {
     if (y < 0 || mo < 0 || d < 0 || h < 0 || mi < 0 || se < 0) return NAN;
     if (b[4] != '-' || b[7] != '-' || (b[10] != 'T' && b[10] != ' ') ||
         b[13] != ':' || b[16] != ':') return NAN;
+
+    // 値域を検査する。壊れた 1 行の timestamp("9999-99-99T99:99:99Z" など)が lastActivity を
+    // 乗っ取り、日別グラフに幻の日を作るのを防ぐ。60 秒は閏秒。
+    if (y < 1970 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31 ||
+        h > 23 || mi > 59 || se > 60) return NAN;
 
     gsize i = 19;
     double frac = 0.0;
@@ -431,8 +441,12 @@ static void load_config(Stats *s) {
         JsonNode *rn = json_parser_get_root(p);
         if (rn && JSON_NODE_HOLDS_OBJECT(rn)) {
             JsonObject *o = json_node_get_object(rn);
+            // CLAUDE_PROJECTS_DIR が指定されているときは config.json で上書きしない。
+            // 上書きすると、パリティ検証が意図したディレクトリではなく実データを見てしまい、
+            // 「一致した」という結果自体が無意味になる。
+            const char *env_dir = g_getenv("CLAUDE_PROJECTS_DIR");
             const char *pd = json_object_get_string_member_with_default(o, "projectsDir", NULL);
-            if (pd && *pd) {
+            if ((!env_dir || !*env_dir) && pd && *pd) {
                 g_free(s->projects_dir);
                 s->projects_dir = g_strdup(pd);
             }
@@ -551,21 +565,19 @@ static GPtrArray *enumerate_files(const char *root) {
             if (ent->d_type == DT_DIR) { is_dir = TRUE; known = TRUE; }
             else if (ent->d_type != DT_UNKNOWN) { is_dir = FALSE; known = TRUE; }
 #endif
+            // d_type を埋めない FS がある（DT_UNKNOWN）。そこで打ち切るとプロジェクトフォルダを
+            // 丸ごと見落とすので、確かめてから降りる。判定は lstat で行う。stat だとリンク先を
+            // 見てしまい、親を指すシンボリックリンクで列挙が無限に潜る。
+            if (!known) {
+                struct stat lst;
+                if (lstat(child, &lst) == 0 && S_ISDIR(lst.st_mode)) is_dir = TRUE;
+            }
             if (is_dir) {
                 g_ptr_array_add(stack, child_rel);   // 所有権を移す
                 g_free(child);
                 continue;
             }
-            // d_type が使えない FS では stat で確かめる。シンボリックリンクは辿らない。
             if (!g_str_has_suffix(name, ".jsonl")) {
-                if (!known) {
-                    struct stat st;
-                    if (stat(child, &st) == 0 && S_ISDIR(st.st_mode)) {
-                        g_ptr_array_add(stack, child_rel);
-                        g_free(child);
-                        continue;
-                    }
-                }
                 g_free(child);
                 g_free(child_rel);
                 continue;
@@ -757,6 +769,17 @@ static gboolean extract_row(JsonObject *root, Row *out) {
     return TRUE;
 }
 
+// 改行で終わっていない末尾の行が、完全な JSON オブジェクトとして読めるか。
+static gboolean is_json_object_line(ParseCtx *ctx, const char *line, gsize len) {
+    gboolean has_content = FALSE;
+    for (gsize i = 0; i < len; i++)
+        if (!is_json_space(line[i])) { has_content = TRUE; break; }
+    if (!has_content) return FALSE;
+    if (!json_parser_load_from_data(ctx->parser, line, (gssize)len, NULL)) return FALSE;
+    JsonNode *rn = json_parser_get_root(ctx->parser);
+    return rn && JSON_NODE_HOLDS_OBJECT(rn);
+}
+
 // 生バイトの 1 行を処理して rows / cwds に積む。
 static void process_line(ParseCtx *ctx, const char *line, gsize len,
                          GArray *rows, GPtrArray *cwds) {
@@ -792,13 +815,17 @@ static void process_line(ParseCtx *ctx, const char *line, gsize len,
 // offset 以降を 1MiB ずつストリーミングで読み、rows / cwds / consumed / tail_hash を埋める。
 // 旧実装はファイル全体を g_malloc で丸読みし、1 行ごとに g_strndup + JsonParser 生成を
 // していた（33.8 万回の GObject 生成）。
-static void parse_file(const char *path, gint64 offset, gint64 *consumed, guint64 *tail,
-                       GArray *rows, GPtrArray *cwds) {
+//
+// 開けなかった場合は FALSE を返す。呼び出し側はその状態を記録してはならない
+// （consumed=0 の状態を (size, mtime) と組にして残すと、次回起動でそれが再利用され、
+// 中身のあるファイルを永久に空として扱う）。
+static gboolean parse_file(const char *path, gint64 offset, gint64 *consumed, guint64 *tail,
+                           GArray *rows, GPtrArray *cwds) {
     *consumed = 0;
     *tail = 0;
     FILE *f = fopen(path, "rb");
-    if (!f) return;
-    if (offset > 0 && fseeko(f, (off_t)offset, SEEK_SET) != 0) { fclose(f); return; }
+    if (!f) return FALSE;
+    if (offset > 0 && fseeko(f, (off_t)offset, SEEK_SET) != 0) { fclose(f); return FALSE; }
 
     ParseCtx *ctx = parse_ctx_get();
     g_byte_array_set_size(ctx->carry, 0);
@@ -828,7 +855,20 @@ static void parse_file(const char *path, gint64 offset, gint64 *consumed, guint6
         if (n < READ_CHUNK) break;
     }
 
-    // 完全行(最後の改行まで)のバイト数 = 読んだ総量 - 末尾の未完行。
+    // 末尾が改行で終わっていないファイル。クラッシュしたセッションは「完全な 1 行だけ書いて
+    // 改行を書けずに死んだ」状態を残す。それを常に捨てると、そのメッセージは永久に失われる。
+    //
+    // 完全な JSON オブジェクトとして読めるなら 1 行として処理し、消費位置もそこまで進める。
+    // 読めなければ書きかけとみなして次回へ持ち越す（書きかけの JSON はまず妥当にならない）。
+    // 直後に書き手が改行と次の行を追記した場合、次回はその改行から読み始めることになり、
+    // 空行として無視されるだけなので二重計上は起きない。
+    if (ctx->carry->len > 0 &&
+        is_json_object_line(ctx, (const char *)ctx->carry->data, ctx->carry->len)) {
+        process_line(ctx, (const char *)ctx->carry->data, ctx->carry->len, rows, cwds);
+        g_byte_array_set_size(ctx->carry, 0);
+    }
+
+    // 完全行のバイト数 = 読んだ総量 - 持ち越した未完行。
     // 旧実装はここでデコード後の文字列を再エンコードした長さを使っていたため、不正な
     // UTF-8 が U+FFFD(3 バイト)に化けるとオフセットが実データを飛び越え、以後その
     // ファイルへの追記を永久に取りこぼしていた。
@@ -840,6 +880,7 @@ static void parse_file(const char *path, gint64 offset, gint64 *consumed, guint6
     *tail = tail_hash_of(f, offset + c);
     g_byte_array_set_size(ctx->carry, 0);
     fclose(f);
+    return TRUE;
 }
 
 // ---- 永続キャッシュ --------------------------------------------------------
@@ -920,18 +961,25 @@ static char *unescape_field(const char *b, gsize len) {
     return g_string_free(g, FALSE);
 }
 
+// 壊れた/細工されたキャッシュに巨大な数値が入っていても、桁あふれさせてはならない。
+// C の符号付き整数のオーバーフローは未定義動作であり、クラッシュより悪い（最適化器が
+// 検査ごと消しうる）。あふれを検出したら FALSE を返し、キャッシュ全体を捨ててフルスキャンへ
+// 落ちる。負の最小値(INT64_MIN)は表現しない: キャッシュに現れる値はサイズ・mtime・件数で、
+// そこまで振り切れた値は正当なキャッシュではない。
 static gboolean parse_i64(const char *b, gsize len, gint64 *out) {
     if (len == 0) return FALSE;
-    gint64 v = 0;
     gsize i = 0;
     gboolean neg = FALSE;
     if (b[0] == '-') { neg = TRUE; i = 1; }
     if (i >= len) return FALSE;
+    guint64 v = 0;
     for (; i < len; i++) {
         if (b[i] < '0' || b[i] > '9') return FALSE;
-        v = v * 10 + (b[i] - '0');
+        guint64 d = (guint64)(b[i] - '0');
+        if (v > ((guint64)G_MAXINT64 - d) / 10) return FALSE;   // v*10 + d > INT64_MAX
+        v = v * 10 + d;
     }
-    *out = neg ? -v : v;
+    *out = neg ? -(gint64)v : (gint64)v;
     return TRUE;
 }
 
@@ -940,7 +988,9 @@ static gboolean parse_u64(const char *b, gsize len, guint64 *out) {
     guint64 v = 0;
     for (gsize i = 0; i < len; i++) {
         if (b[i] < '0' || b[i] > '9') return FALSE;
-        v = v * 10 + (guint64)(b[i] - '0');
+        guint64 d = (guint64)(b[i] - '0');
+        if (v > (G_MAXUINT64 - d) / 10) return FALSE;           // 符号なしは巻き戻るだけだが、
+        v = v * 10 + d;                                          // 黙って別の値になるのは同じく害
     }
     *out = v;
     return TRUE;
@@ -1009,6 +1059,9 @@ static GHashTable *load_cache(const char *config_path, const char *dir) {
         guint n = split_fields(lp, ll, f);
         gint64 fsize, mtime, consumed, cwd_count, row_count;
         guint64 th;
+        // 値域も検査する。負の size/consumed はこちらが書いた値ではありえず、そのまま
+        // 使うと fseeko や tail_hash の計算が破綻する。件数の負値も同様。
+        // consumed > size は正当（stat の直後に書き手が追記すると起こる）なので弾かない。
         if (n < 8 || f[0].len != 1 || f[0].p[0] != 'F' ||
             !parse_i64(f[2].p, f[2].len, &fsize) ||
             !parse_i64(f[3].p, f[3].len, &mtime) ||
@@ -1016,6 +1069,7 @@ static GHashTable *load_cache(const char *config_path, const char *dir) {
             !parse_u64(f[5].p, f[5].len, &th) ||
             !parse_i64(f[6].p, f[6].len, &cwd_count) ||
             !parse_i64(f[7].p, f[7].len, &row_count) ||
+            fsize < 0 || consumed < 0 ||
             cwd_count < 0 || row_count < 0) { ok = FALSE; break; }
 
         char *rel = unescape_field(f[1].p, f[1].len);
@@ -1280,6 +1334,36 @@ static void reindex(Stats *s) {
     }
 }
 
+// ---- 読み方の判定 ----------------------------------------------------------
+//
+// 既知の状態（キャッシュ or メモリ）と、今 stat して観測した (size, mtime) から読み方を決める。
+// フルスキャンとティックで必ず同じ規則を使う。
+//
+//   PLAN_REUSE : (size, mtime) が一致 = 変化なし。ファイルを 1 バイトも開かない。
+//   PLAN_APPEND: 伸びている。前半が書き換わっていないことを末尾ハッシュで確かめ、追記分だけ読む。
+//   PLAN_FULL  : それ以外（縮んだ・同サイズで中身が変わった・末尾ハッシュ不一致・未知）。
+//
+// size と consumed だけを見て mtime を見ないと、同じ長さのまま中身を書き換えられたファイルが
+// 永久に再読み込みされない。同サイズの書き換えでは mtime が必ず変わるので REUSE に入らず、
+// size > consumed も成り立たない(consumed == size)ので APPEND にも入らず、FULL に落ちる。
+typedef struct { gint64 size, mtime_ns, consumed; guint64 tail_hash; } Known;
+
+static int plan_for(const FileState *fs, const Known *k) {
+    if (!k) return PLAN_FULL;
+    if (k->size == fs->size && k->mtime_ns == fs->mtime_ns) return PLAN_REUSE;
+    if (fs->size > k->consumed && tail_hash_path(fs->path, k->consumed) == k->tail_hash)
+        return PLAN_APPEND;
+    return PLAN_FULL;
+}
+
+// 監視対象がディレクトリとして見えるか。ネットワークボリューム上にある、あるいは一時的に
+// リネームされると、列挙は空を返す。それを「全ファイルが消えた」と解釈して集計とキャッシュを
+// 捨ててはならない（キャッシュはヘッダだけに切り詰められ、UI は 0 を表示し、次の起動は
+// 1.5GB のフルスキャンからやり直しになる）。見えないときは集計もキャッシュも触らない。
+static gboolean projects_dir_readable(const char *root) {
+    return root && *root && g_file_test(root, G_FILE_TEST_IS_DIR);
+}
+
 // ---- スキャンジョブ（ワーカスレッド）--------------------------------------
 //
 // ワーカは Stats を一切触らない。必要なもの(パス・キャッシュの場所)は所有コピーで受け取り、
@@ -1292,6 +1376,7 @@ typedef struct {
     char *config_path;
     gboolean use_cache;
     gboolean is_tick;
+    gboolean skipped;         // 監視対象が見えなかった: 結果を取り込まない
 
     GMutex prog_lock;
     gint files_done, files_total;
@@ -1300,7 +1385,7 @@ typedef struct {
     gint64 last_push_us;
 
     GPtrArray *files;         // FileState*（正準順・所有）
-    GHashTable *known;        // tick 用: char* path -> gint64*（メインからの所有コピー）
+    GHashTable *known;        // tick 用: char* path -> Known*（メインからの所有コピー）
 } ScanJob;
 
 static void scan_job_free(ScanJob *j) {
@@ -1366,9 +1451,12 @@ static void parse_task(gpointer data, gpointer unused) {
     FileState *fs = t->fs;
     gint64 consumed = 0;
     guint64 tail = 0;
-    parse_file(fs->path, fs->base, &consumed, &tail, fs->rows, fs->cwds);
-    fs->consumed = fs->base + consumed;
-    fs->tail_hash = tail;
+    if (parse_file(fs->path, fs->base, &consumed, &tail, fs->rows, fs->cwds)) {
+        fs->consumed = fs->base + consumed;
+        fs->tail_hash = tail;
+    } else {
+        fs->failed = TRUE;   // 開けなかった: 読めていない値で状態を上書きしない
+    }
 
     g_mutex_lock(&t->job->prog_lock);
     t->job->files_done++;
@@ -1396,6 +1484,8 @@ static void parse_all(GPtrArray *work) {
 // 完了時、j->files に正準順の FileState 一式が入る。キャッシュ書き戻しもここで行う。
 static void run_full_scan(ScanJob *j) {
     gint64 t = g_get_monotonic_time();
+    // 監視対象が一瞬見えないだけのときに、集計とキャッシュを捨ててはならない。
+    if (!projects_dir_readable(j->projects_dir)) { j->skipped = TRUE; return; }
     GPtrArray *files = enumerate_files(j->projects_dir);
     t = prof_mark("enumerate", t);
     GHashTable *cache = j->use_cache ? load_cache(j->config_path, j->projects_dir)
@@ -1411,35 +1501,35 @@ static void run_full_scan(ScanJob *j) {
 
     for (guint i = 0; i < files->len; i++) {
         FileState *fs = g_ptr_array_index(files, i);
-        fs->rows = rows_new();
-        fs->cwds = g_ptr_array_new_with_free_func(g_free);
-        fs->plan = PLAN_FULL;
         fs->base = 0;
 
         CacheEntry *ce = g_hash_table_lookup(cache, fs->rel);
+        Known known;
         if (ce) {
-            if (ce->size == fs->size && ce->mtime_ns == fs->mtime_ns) {
-                // 変化なし: ファイルを 1 バイトも開かない
-                g_array_free(fs->rows, TRUE);
-                g_ptr_array_free(fs->cwds, TRUE);
-                fs->rows = ce->rows; ce->rows = NULL;     // 所有権を奪う
-                fs->cwds = ce->cwds; ce->cwds = NULL;
-                fs->consumed = ce->consumed;
-                fs->tail_hash = ce->tail_hash;
-                fs->plan = PLAN_REUSE;
-                reuse_count++;
-                continue;
-            }
-            if (fs->size > ce->consumed &&
-                tail_hash_path(fs->path, ce->consumed) == ce->tail_hash) {
-                // 追記のみ: キャッシュの Row を土台にして、続きだけ読む
-                g_array_free(fs->rows, TRUE);
-                g_ptr_array_free(fs->cwds, TRUE);
-                fs->rows = ce->rows; ce->rows = NULL;
-                fs->cwds = ce->cwds; ce->cwds = NULL;
-                fs->plan = PLAN_APPEND;
-                fs->base = ce->consumed;
-            }
+            known.size = ce->size;
+            known.mtime_ns = ce->mtime_ns;
+            known.consumed = ce->consumed;
+            known.tail_hash = ce->tail_hash;
+        }
+        fs->plan = plan_for(fs, ce ? &known : NULL);
+
+        if (fs->plan == PLAN_REUSE) {
+            // 変化なし: ファイルを 1 バイトも開かない。行はキャッシュから所有権ごと奪う。
+            fs->rows = ce->rows; ce->rows = NULL;
+            fs->cwds = ce->cwds; ce->cwds = NULL;
+            fs->consumed = ce->consumed;
+            fs->tail_hash = ce->tail_hash;
+            reuse_count++;
+            continue;
+        }
+        if (fs->plan == PLAN_APPEND) {
+            // 追記のみ: キャッシュの Row を土台にして、続きだけ読む
+            fs->rows = ce->rows; ce->rows = NULL;
+            fs->cwds = ce->cwds; ce->cwds = NULL;
+            fs->base = ce->consumed;
+        } else {
+            fs->rows = rows_new();
+            fs->cwds = g_ptr_array_new_with_free_func(g_free);
         }
         ParseTask *t = g_new0(ParseTask, 1);
         t->job = j;
@@ -1463,6 +1553,14 @@ static void run_full_scan(ScanJob *j) {
     g_ptr_array_free(work, TRUE);
     t = prof_mark("parse", t);
 
+    // 開けなかったファイルは状態ごと落とす。consumed=0 の状態を、観測した (size, mtime) と
+    // 組にしてキャッシュに残すと、次回起動で「変化なし」と判定され、中身のあるファイルを
+    // 永久に空として扱う。落としておけば次回はキャッシュ未登録として読み直される。
+    for (guint i = files->len; i > 0; i--) {
+        FileState *fs = g_ptr_array_index(files, i - 1);
+        if (fs->failed) g_ptr_array_remove_index(files, i - 1);   // free func が解放する
+    }
+
     j->files = files;
 
     // キャッシュに反映すべき変化があるときだけ書き戻す（ワーカ内で行う）。
@@ -1475,30 +1573,25 @@ static void run_full_scan(ScanJob *j) {
 // ティック本体（ワーカスレッド）。追記・新規・消滅だけを拾う。
 // 既知のオフセットは所有コピー(j->known)で受け取るので、Stats には触れない。
 static void run_tick(ScanJob *j) {
+    // 監視対象が一瞬見えないだけのときに、集計とキャッシュを捨ててはならない。
+    if (!projects_dir_readable(j->projects_dir)) { j->skipped = TRUE; return; }
     GPtrArray *files = enumerate_files(j->projects_dir);
     GPtrArray *work = g_ptr_array_new();
 
     for (guint i = 0; i < files->len; i++) {
         FileState *fs = g_ptr_array_index(files, i);
-        gint64 *off = g_hash_table_lookup(j->known, fs->path);
-        if (off && fs->size == *off) {     // 変化なし
-            fs->plan = PLAN_KEEP;
-            fs->consumed = *off;
-            continue;
-        }
+        const Known *k = g_hash_table_lookup(j->known, fs->path);
+        fs->plan = plan_for(fs, k);       // フルスキャンと同じ規則
+        if (fs->plan == PLAN_REUSE) continue;   // 変化なし: 既存の状態をそのまま使う
+
         fs->rows = rows_new();
         fs->cwds = g_ptr_array_new_with_free_func(g_free);
-        if (!off || fs->size < *off) {     // 新規 or 縮んだ(再生成) = 作り直し
-            fs->plan = PLAN_FULL;
-            fs->base = 0;
-        } else {                            // 追記
-            fs->plan = PLAN_APPEND;
-            fs->base = *off;
-        }
+        fs->base = (fs->plan == PLAN_APPEND) ? k->consumed : 0;
         ParseTask *t = g_new0(ParseTask, 1);
         t->job = j;
         t->fs = fs;
         t->bytes = fs->size - fs->base;
+        if (t->bytes < 0) t->bytes = 0;
         g_ptr_array_add(work, t);
     }
 
@@ -1526,23 +1619,31 @@ static void commit_full(Stats *s, ScanJob *j) {
 static void commit_tick(Stats *s, ScanJob *j) {
     GPtrArray *neu = g_ptr_array_new_with_free_func(file_state_free);
     GHashTable *kept = g_hash_table_new(g_direct_hash, g_direct_equal);
-    gboolean changed = (!s->files || s->files->len != j->files->len);
+    // 列挙順は正準順(パス集合の純関数)なので、集合が変わらない限り並びも変わらない。
+    // よって「新規・作り直し・追記・消滅」を拾えば changed は漏れなく判定できる。
+    gboolean changed = FALSE;
 
     for (guint i = 0; i < j->files->len; i++) {
         FileState *nf = g_ptr_array_index(j->files, i);
         FileState *old = g_hash_table_lookup(s->by_path, nf->path);
 
-        if (!old || nf->plan == PLAN_FULL) {
-            if (old) changed = TRUE;                 // 作り直し
-            if (!old) changed = TRUE;                // 新規
-            g_ptr_array_add(neu, nf);
-            g_ptr_array_index(j->files, i) = NULL;   // 所有権を移す
+        // 開けなかった: 読めていない値で状態を上書きしない。既存の状態はそのまま残す
+        // （新規なら状態を作らない。次のティックで拾い直す）。
+        if (nf->failed) {
+            if (old) { g_ptr_array_add(neu, old); g_hash_table_add(kept, old); }
             continue;
         }
-        if (!changed && s->files && i < s->files->len &&
-            g_ptr_array_index(s->files, i) != old) changed = TRUE;   // 並び順が変わった
 
-        if (nf->plan == PLAN_APPEND && nf->consumed > nf->base) {
+        if (!old || nf->plan == PLAN_FULL) {
+            // 新規、または作り直し（縮んだ・同サイズで中身が変わった・末尾ハッシュ不一致）。
+            // nf は (size, mtime) を「この読み取りを駆動した列挙」から持っているので正しい。
+            g_ptr_array_add(neu, nf);
+            g_ptr_array_index(j->files, i) = NULL;   // 所有権を移す
+            changed = TRUE;
+            continue;
+        }
+
+        if (nf->plan == PLAN_APPEND) {
             // Row を移す（文字列の所有権ごと）。移動元の clear_func は外す。
             if (nf->rows->len > 0)
                 g_array_append_vals(old->rows, nf->rows->data, nf->rows->len);
@@ -1554,12 +1655,16 @@ static void commit_tick(Stats *s, ScanJob *j) {
                     if (g_strcmp0(g_ptr_array_index(old->cwds, m), cw) == 0) { dup = TRUE; break; }
                 if (!dup) g_ptr_array_add(old->cwds, g_strdup(cw));
             }
+            // (size, mtime) は「その内容を読んだときに観測した値」で更新する。
+            old->size = nf->size;
+            old->mtime_ns = nf->mtime_ns;
             old->consumed = nf->consumed;
             old->tail_hash = nf->tail_hash;
             changed = TRUE;
         }
-        old->size = nf->size;
-        old->mtime_ns = nf->mtime_ns;
+        // PLAN_REUSE: 何も触らない。size/mtime も「読んだときの値」のままにする。ここで
+        // stat し直した値に差し替えると、古い行データと新しい (size, mtime) が組になり、
+        // 次回起動の再利用判定が通って、その間の追記を永久に失う。
         g_ptr_array_add(neu, old);
         g_hash_table_add(kept, old);
     }
@@ -1642,7 +1747,9 @@ static gboolean scan_done_cb(gpointer data) {
     Stats *s = j->s;
 
     // 走行中に監視パスが変わっていたら結果を捨てる（保留中の再スキャンで拾い直す）。
-    gboolean stale = s->abandoned || g_strcmp0(j->projects_dir, s->projects_dir) != 0;
+    // j->skipped は監視対象が見えなかったケース。集計もキャッシュも触らない。
+    gboolean stale = s->abandoned || j->skipped ||
+                     g_strcmp0(j->projects_dir, s->projects_dir) != 0;
     if (!stale) {
         if (j->is_tick) commit_tick(s, j);
         else commit_full(s, j);
@@ -1650,7 +1757,7 @@ static gboolean scan_done_cb(gpointer data) {
     s->scanning = FALSE;
     s->busy = FALSE;
     if (s->worker) { g_thread_unref(s->worker); s->worker = NULL; }
-    if (!j->is_tick) {
+    if (!j->is_tick && !j->skipped) {
         s->files_total = j->files_total;
         s->bytes_total = j->bytes_total;
         s->files_done = j->files_total;
@@ -1702,11 +1809,13 @@ void stats_scan_once(Stats *s) {
     ScanJob *j = scan_job_new(s, TRUE, FALSE);
     s->scanning = TRUE;
     run_full_scan(j);
-    commit_full(s, j);
+    if (!j->skipped) {   // 監視対象が見えないときは集計もキャッシュも触らない
+        commit_full(s, j);
+        s->files_done = s->files_total = j->files_total;
+        s->bytes_done = s->bytes_total = j->bytes_total;
+        s->from_cache = j->from_cache;
+    }
     s->scanning = FALSE;
-    s->files_done = s->files_total = j->files_total;
-    s->bytes_done = s->bytes_total = j->bytes_total;
-    s->from_cache = j->from_cache;
     scan_job_free(j);
 }
 
@@ -1717,10 +1826,15 @@ void stats_tick(Stats *s) {
     ScanJob *j = scan_job_new(s, FALSE, TRUE);
     j->known = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     if (s->files) {
+        // 読み方の判定にはフルスキャンと同じ材料が要る。consumed だけを渡すと、同じ長さの
+        // まま中身が書き換えられたファイルを見落とす。
         for (guint i = 0; i < s->files->len; i++) {
             FileState *fs = g_ptr_array_index(s->files, i);
-            gint64 *v = g_new(gint64, 1);
-            *v = fs->consumed;
+            Known *v = g_new0(Known, 1);
+            v->size = fs->size;
+            v->mtime_ns = fs->mtime_ns;
+            v->consumed = fs->consumed;
+            v->tail_hash = fs->tail_hash;
             g_hash_table_insert(j->known, g_strdup(fs->path), v);
         }
     }
@@ -1742,9 +1856,15 @@ Stats *stats_new(void) {
     }
     s->projects_dir = g_strdup(s->default_projects_dir);
 
+    // atoi は桁あふれで未定義動作。環境変数は外から来る値なので、検査つきで読む。
     const char *ms = g_getenv("REFRESH_INTERVAL_MS");
-    int v = ms ? atoi(ms) : 0;
-    s->interval_ms = (ms && v > 0) ? CLAMP(v, 500, 600000) : 3000;
+    gint64 v = 0;
+    if (ms && *ms) {
+        char *end = NULL;
+        v = g_ascii_strtoll(ms, &end, 10);
+        if (end == ms) v = 0;   // 数値として読めない
+    }
+    s->interval_ms = (v > 0) ? (int)CLAMP(v, 500, 600000) : 3000;
 
     // config.json は ${XDG_CONFIG_HOME:-~/.config}/ClaudeTokenMonitor/ に置く。
     // 永続キャッシュはその隣の cache/<hash(projectsDir)>.txt。
@@ -1776,6 +1896,15 @@ void stats_set_changed_cb(Stats *s, StatsChangedFn cb, gpointer user_data) {
 }
 
 // タイマーを止め、ワーカを回収し、キャッシュを書き出す（終了時に呼ぶ）。
+//
+// ここで stat をやり直してはならない。終了時に観測した新しい (size, mtime) を、最後の
+// ティック時点の古い行データと組にして書くと、次回起動の再利用判定 (size, mtime が一致)
+// が通ってしまい、最後のティック以降に追記された分を永久に読まなくなる。書き出すのは
+// s->files が持つ「そのファイルを読んだときに観測した値」だけである。
+//
+// 組み立て(十数 MB)はメインスレッドで行うが、ここは終了処理であり、プロセスが消える前に
+// 書き終える必要があるので待つほかない。定期的な書き戻し(maybe_save_cache)と初回スキャンの
+// 書き戻し(run_full_scan)はどちらもワーカスレッド上なので、稼働中に UI が固まることはない。
 void stats_stop(Stats *s) {
     if (!s) return;
     if (s->worker) {
