@@ -140,7 +140,15 @@ def aggregate():
             except OSError:
                 continue
             with f:
-                for line in f:
+                # 完全な行（改行で終端された行）だけを読む。ネイティブ 3 版は追記中のファイルを
+                # 相手にするため、末尾の未完行は次回まで持ち越す。ここで最終行を読んでしまうと、
+                # 書きかけの JSON を解釈したうえにオフセットがそこを飛び越え、本当の行が
+                # 永久に失われる。実データ 5,026 ファイルはすべて改行で終わっているので、
+                # この規則が結果に影響することはない。
+                lines = f.read().split("\n")
+                if lines and lines[-1] != "":
+                    lines.pop()          # 改行で終わっていない最終行は捨てる
+                for line in lines:
                     line = line.strip()
                     if not line:
                         continue

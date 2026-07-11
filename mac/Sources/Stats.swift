@@ -990,7 +990,7 @@ final class Stats {
     // ---- パース（共有状態に触らない。並列に呼んでよい）-------------------------
 
     private static let usagePattern: [UInt8] = Array(#""usage""#.utf8)
-    private static let cwdPattern: [UInt8] = Array(#""cwd":""#.utf8)
+    private static let cwdPattern: [UInt8] = Array(#""cwd""#.utf8)
 
     private static func findByte(_ hay: UnsafeBufferPointer<UInt8>, _ b: UInt8, from: Int) -> Int? {
         guard let base = hay.baseAddress, from < hay.count else { return nil }
@@ -1086,29 +1086,56 @@ final class Stats {
         if let row = extractRow(root) { pf.rows.append(row) }
     }
 
-    // `"cwd":"` の直後から、エスケープを保ったまま閉じ引用符までを取り出し、
-    // JSON 文字列として正しくデコードする（\uXXXX や \\ を自前で解釈しない）。
+    // キー `"cwd"` を探し、その後ろが「空白* : 空白* "」であることを確かめてから値を取り出す。
+    //
+    // 実データ(Claude Code)はコロンの後ろに空白を置かないコンパクト JSON だが、JSON 仕様では
+    // 空白を挟めるので `"cwd":"` という 7 バイトを決め打ちにはできない。書き出し側が
+    // `"cwd": "..."` に変わった瞬間、cwd を静かに取りこぼしてプロジェクト名がエンコード済み
+    // フォルダ名に化け、移動統合も壊れる。
+    //
+    // `"cwd"` が値として現れること（例: {"key":"cwd"}）もありうるので、キーの形をしていない
+    // 出現は読み飛ばして次を探す。
     private static func extractCwd(_ line: UnsafeBufferPointer<UInt8>) -> String? {
-        guard let i = find(line, cwdPattern) else { return nil }
-        var j = i + cwdPattern.count
-        var quoted: [UInt8] = [0x22]
-        while j < line.count {
-            let c = line[j]
-            if c == 0x5c {                       // バックスラッシュ: 次の 1 バイトごと通す
-                if j + 1 >= line.count { return nil }
-                quoted.append(c)
-                quoted.append(line[j + 1])
-                j += 2
-                continue
-            }
-            if c == 0x22 { break }               // 閉じ引用符
-            quoted.append(c)
+        var from = 0
+        while from < line.count {
+            guard let i = find(UnsafeBufferPointer(rebasing: line[from...]), cwdPattern)
+            else { return nil }
+            var j = from + i + cwdPattern.count
+            from = j                                   // 次の探索開始位置
+
+            while j < line.count, isJsonSpace(line[j]) { j += 1 }
+            guard j < line.count, line[j] == 0x3a else { continue }   // ':'
             j += 1
+            while j < line.count, isJsonSpace(line[j]) { j += 1 }
+            guard j < line.count, line[j] == 0x22 else { continue }   // 値の開き引用符
+            j += 1
+
+            // エスケープを保ったまま閉じ引用符までを切り出し、JSON 文字列としてデコードする
+            // （\uXXXX や \\ を自前で解釈しない）。
+            var quoted: [UInt8] = [0x22]
+            while j < line.count {
+                let c = line[j]
+                if c == 0x5c {                         // バックスラッシュ: 次の 1 バイトごと通す
+                    if j + 1 >= line.count { return nil }
+                    quoted.append(c)
+                    quoted.append(line[j + 1])
+                    j += 2
+                    continue
+                }
+                if c == 0x22 { break }                 // 閉じ引用符
+                quoted.append(c)
+                j += 1
+            }
+            if j >= line.count { return nil }          // 閉じ引用符が無い = 壊れた行
+            quoted.append(0x22)
+            return (try? JSONSerialization.jsonObject(with: Data(quoted),
+                                                      options: [.fragmentsAllowed])) as? String
         }
-        if j >= line.count { return nil }        // 閉じ引用符が無い = 壊れた行
-        quoted.append(0x22)
-        return (try? JSONSerialization.jsonObject(with: Data(quoted),
-                                                  options: [.fragmentsAllowed])) as? String
+        return nil
+    }
+
+    private static func isJsonSpace(_ b: UInt8) -> Bool {
+        b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d
     }
 
     // パース済みの 1 行から、集計に必要な事実だけを抜き出す。コストはここでは計算しない。
