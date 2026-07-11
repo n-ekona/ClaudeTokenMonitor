@@ -58,8 +58,13 @@ internal static class Program
             AttachConsole(ATTACH_PARENT_PROCESS);
             var dumpStats = new Stats();
             dumpStats.ScanOnce();
-            Console.Out.Write(dumpStats.SnapshotJson());
-            Console.Out.Flush();
+            // 標準出力へ UTF-8(BOM 無し)バイトを直接書く。Console.Out のエンコーディングは
+            // Windows で環境依存(コードページ)になり、日本語のプロジェクト名を含む JSON が
+            // 文字化け・エンコード失敗する。parity_check.py は UTF-8 で読む前提。
+            var bytes = new System.Text.UTF8Encoding(false).GetBytes(dumpStats.SnapshotJson());
+            using var stdout = Console.OpenStandardOutput();
+            stdout.Write(bytes, 0, bytes.Length);
+            stdout.Flush();
             return;
         }
 

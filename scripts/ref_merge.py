@@ -13,6 +13,11 @@ seenIds(メッセージID)で全フォルダ横断 dedup。
 import argparse, json, glob, os, re, sys
 from datetime import datetime, timedelta, timezone
 
+# スナップショットには日本語のプロジェクト名が含まれる。Windows の既定 stdout は cp1252 なので、
+# print すると UnicodeEncodeError で落ちる。プラットフォームによらず UTF-8 で出力する。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
 BASE = os.environ.get("CLAUDE_PROJECTS_DIR") or os.path.expanduser("~/.claude/projects")
 HOME = os.path.expanduser("~")
 

@@ -20,5 +20,5 @@ fi
 echo "==> ビルド ($PKGS)"
 ${CC:-cc} -O2 -Wall $(pkg-config --cflags $PKGS) \
   -o tokenmonitor src/main.c src/stats.c \
-  $(pkg-config --libs $PKGS)
+  $(pkg-config --libs $PKGS) -lm
 echo "==> 完了: ./tokenmonitor"

@@ -28,6 +28,10 @@ import os
 import shutil
 import sys
 
+# 出力パスに日本語が含まれることがある。Windows の既定 stdout(cp1252)で落ちないよう UTF-8 に固定。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
 # 固定の擬似乱数（seed 依存の実装差を避けるため、乱数は一切使わず全て決め打ちにする）
 MODELS = [
     "claude-opus-4-8-20260101",   # 接頭辞一致で claude-opus-4-8 の単価に当たる

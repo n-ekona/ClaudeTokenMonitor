@@ -10,6 +10,12 @@ models / projects は name をキーにした集合として比較しつつ、�
 「tokens 降順」不変条件が保たれているかも個別に検査する。差分があれば非 0 で終了する。"""
 import json, sys
 
+# 差分出力に日本語のプロジェクト名が含まれる。Windows の既定 stdout は cp1252 のため、
+# 失敗時の diff 表示が UnicodeEncodeError で落ちて本当の原因が隠れる。UTF-8 に固定する。
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, "reconfigure"):
+        _s.reconfigure(encoding="utf-8")
+
 IGNORED = ("now", "startedAt", "intervalMs", "ui", "projectsDir", "pricing", "scan")
 INT_FIELDS = ("input", "output", "cacheWrite5m", "cacheWrite1h", "cacheRead",
               "messages", "tokens")
