@@ -34,19 +34,26 @@ jobs:
         shell: pwsh
         working-directory: ${{ github.workspace }}
         run: |
-          python scripts/gen_test_corpus.py synth
+          $ErrorActionPreference = "Stop"
+          # 各コマンドの終了コードを明示的に確認する。pwsh は既定では最後のコマンドの
+          # 終了コードしか step の成否に反映しないため、cold の失敗を取りこぼしうる。
+          function Check { if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
+
+          python scripts/gen_test_corpus.py synth; Check
           $env:CLAUDE_PROJECTS_DIR = "$PWD/synth/projects"
-          python scripts/ref_merge.py --snapshot > ref.json
+          # 参照が空でないことを確かめる(CLAUDE_PROJECTS_DIR が無視されると空同士で通ってしまう)。
+          python scripts/ref_merge.py --snapshot > ref.json; Check
+          python scripts/parity_check.py ref.json ref.json --min-tokens 1; Check
 
           $exe = "windows/desktop/bin/Release/net9.0-windows/ClaudeTokenMonitor.exe"
           Remove-Item -Recurse -Force "$env:LOCALAPPDATA/ClaudeTokenMonitor/cache" -ErrorAction SilentlyContinue
 
           Start-Process -FilePath $exe -ArgumentList "--dump-snapshot" -NoNewWindow -Wait -RedirectStandardOutput cold.json
-          python scripts/parity_check.py cold.json ref.json
+          python scripts/parity_check.py cold.json ref.json --min-tokens 1; Check
 
           # 2 回目はキャッシュから復元される経路を通る。同じ数値でなければならない。
           Start-Process -FilePath $exe -ArgumentList "--dump-snapshot" -NoNewWindow -Wait -RedirectStandardOutput warm.json
-          python scripts/parity_check.py warm.json ref.json
+          python scripts/parity_check.py warm.json ref.json --min-tokens 1; Check
 
   # ---- macOS (Swift + WKWebView, universal) ----
   macos:
@@ -72,11 +79,11 @@ jobs:
           rm -rf "$HOME/Library/Application Support/ClaudeTokenMonitor/cache"
 
           "$APP" --dump-snapshot > cold.json
-          python3 scripts/parity_check.py cold.json ref.json
+          python3 scripts/parity_check.py cold.json ref.json --min-tokens 1
 
           # 2 回目はキャッシュから復元される経路を通る。同じ数値でなければならない。
           "$APP" --dump-snapshot > warm.json
-          python3 scripts/parity_check.py warm.json ref.json
+          python3 scripts/parity_check.py warm.json ref.json --min-tokens 1
 
   # ---- Linux (C + GTK3 + WebKitGTK) — CI は ubuntu でビルド確認 ----
   linux:
@@ -109,8 +116,8 @@ jobs:
 
           # --dump-snapshot は GTK を起動しない（CI にディスプレイは無い）
           "$BIN" --dump-snapshot > cold.json
-          python3 scripts/parity_check.py cold.json ref.json
+          python3 scripts/parity_check.py cold.json ref.json --min-tokens 1
 
           # 2 回目はキャッシュから復元される経路を通る。同じ数値でなければならない。
           "$BIN" --dump-snapshot > warm.json
-          python3 scripts/parity_check.py warm.json ref.json
+          python3 scripts/parity_check.py warm.json ref.json --min-tokens 1

@@ -146,10 +146,22 @@ def cmp_daily(a_list, b_list, diffs):
 
 
 def main():
-    if len(sys.argv) != 3:
-        print(f"usage: {sys.argv[0]} <a.json> <b.json>", file=sys.stderr)
+    args = sys.argv[1:]
+    # --min-tokens N: A 側の総トークンが N 未満なら失敗させる。CLAUDE_PROJECTS_DIR が
+    # 無視されて両者とも空になった場合に、空同士の比較が素通りするのを防ぐ(CI 用)。
+    min_tokens = 0
+    if "--min-tokens" in args:
+        i = args.index("--min-tokens")
+        try:
+            min_tokens = int(args[i + 1])
+        except (IndexError, ValueError):
+            print("error: --min-tokens requires an integer", file=sys.stderr)
+            return 2
+        del args[i:i + 2]
+    if len(args) != 2:
+        print(f"usage: {sys.argv[0]} <a.json> <b.json> [--min-tokens N]", file=sys.stderr)
         return 2
-    paths = sys.argv[1:3]
+    paths = args[:2]
     snaps = []
     for p in paths:
         try:
@@ -166,6 +178,12 @@ def main():
     print(f"A = {paths[0]}")
     print(f"B = {paths[1]}")
     print(f"(ignored: {', '.join(IGNORED)})")
+
+    ta_tokens = num((a.get("total") or {}).get("tokens"))
+    if ta_tokens < min_tokens:
+        print(f"\nFAIL: total tokens {ta_tokens:,} < required minimum {min_tokens:,} "
+              f"(CLAUDE_PROJECTS_DIR が空/無視された可能性)", file=sys.stderr)
+        return 1
 
     if cmp_bucket(a.get("total") or {}, b.get("total") or {}, "total", diffs):
         ok = False
