@@ -82,6 +82,34 @@
   /* ボタン内の線画アイコン（currentColor で文字色に追従） */
   .btn-ico { display:block; flex:0 0 auto; }
   #themeBtn:hover .theme-ico { transform: rotate(30deg); transition: transform .25s ease; }
+  /* ヘッダーのテーマ選択プルダウン（クリックでポップオーバーを開く） */
+  .theme-menu { position: relative; display: inline-flex; }
+  .theme-caret { display:block; flex:0 0 auto; opacity:.7; }
+  .theme-pop {
+    position:absolute; top:calc(100% + 5px); right:0; z-index:60;
+    min-width:190px; max-height:60vh; overflow-y:auto;
+    background:var(--panel); border:1px solid var(--line); border-radius:8px;
+    padding:4px; box-shadow:0 8px 26px rgba(0,0,0,.35);
+  }
+  .theme-pop[hidden] { display:none; }
+  .theme-pop-item {
+    display:flex; align-items:center; gap:9px; width:100%;
+    padding:6px 8px; border:0; border-radius:6px; background:transparent;
+    color:var(--text); font:inherit; font-size:12px; text-align:left; cursor:pointer;
+  }
+  .theme-pop-item:hover { background:var(--panel2); }
+  .theme-pop-item.is-current { background:var(--panel2); font-weight:600; }
+  .theme-pop-item.is-current .theme-pop-label::after { content:" ✓"; color:var(--accent); }
+  .theme-pop .sw {
+    flex:0 0 auto; width:16px; height:16px; border-radius:4px;
+    border:1px solid var(--line); position:relative; display:inline-block;
+  }
+  .theme-pop .sw-dot {
+    position:absolute; right:-2px; bottom:-2px; width:8px; height:8px;
+    border-radius:50%; border:1px solid var(--panel);
+  }
+  /* system は明暗どちらにも解決しうるので半々のスウォッチ */
+  .theme-pop .sw-sys { background:linear-gradient(135deg, #f4f6f9 0 50%, #0f1419 50% 100%); }
   .sep { width:1px; height:18px; background:var(--line); margin:0 4px; }
   canvas { max-height: 260px; }
   .legend { display:flex; flex-wrap:wrap; gap:10px; margin-top:12px; font-size:12px; color:var(--muted); }
@@ -279,7 +307,10 @@
   <span class="meta"><span id="statusDot" class="dot"></span><span id="status" data-i18n="status.waiting">待機中…</span></span>
   <span class="meta" id="projectsDir"></span>
   <div class="controls">
-    <button id="themeBtn" class="icon-btn" data-i18n-title="btn.theme" title="テーマ"><svg class="theme-ico" viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M10 10 L10 1 A9 9 0 0 1 17.79 5.5 Z" fill="#e5484d"/><path d="M10 10 L17.79 5.5 A9 9 0 0 1 17.79 14.5 Z" fill="#f5a623"/><path d="M10 10 L17.79 14.5 A9 9 0 0 1 10 19 Z" fill="#46a758"/><path d="M10 10 L10 19 A9 9 0 0 1 2.21 14.5 Z" fill="#2aa7c4"/><path d="M10 10 L2.21 14.5 A9 9 0 0 1 2.21 5.5 Z" fill="#3e63dd"/><path d="M10 10 L2.21 5.5 A9 9 0 0 1 10 1 Z" fill="#8e4ec6"/><circle cx="10" cy="10" r="3.4" fill="var(--panel2)"/></svg> <span id="themeBtnName"></span></button>
+    <div class="theme-menu">
+      <button id="themeBtn" class="icon-btn" data-i18n-title="btn.theme" title="テーマ" aria-haspopup="menu" aria-expanded="false" aria-controls="themePop"><svg class="theme-ico" viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M10 10 L10 1 A9 9 0 0 1 17.79 5.5 Z" fill="#e5484d"/><path d="M10 10 L17.79 5.5 A9 9 0 0 1 17.79 14.5 Z" fill="#f5a623"/><path d="M10 10 L17.79 14.5 A9 9 0 0 1 10 19 Z" fill="#46a758"/><path d="M10 10 L10 19 A9 9 0 0 1 2.21 14.5 Z" fill="#2aa7c4"/><path d="M10 10 L2.21 14.5 A9 9 0 0 1 2.21 5.5 Z" fill="#3e63dd"/><path d="M10 10 L2.21 5.5 A9 9 0 0 1 10 1 Z" fill="#8e4ec6"/><circle cx="10" cy="10" r="3.4" fill="var(--panel2)"/></svg> <span id="themeBtnName"></span><svg class="theme-caret" viewBox="0 0 10 6" width="9" height="6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 1 L5 5 L9 1"/></svg></button>
+      <div id="themePop" class="theme-pop" role="menu" data-i18n-aria-label="btn.theme" hidden></div>
+    </div>
     <button id="settingsBtn" class="icon-btn" data-i18n-title="btn.settings" title="設定"><svg class="btn-ico" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg> <span data-i18n="btn.settings">設定</span></button>
     <button id="pipBtn" class="icon-btn" data-i18n-title="btn.pip" title="PiP"><svg class="btn-ico" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 9V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h4"/><rect width="10" height="7" x="12" y="13" rx="2"/></svg> <span data-i18n="btn.pip">PiP</span></button>
   </div>
@@ -599,6 +630,7 @@ function translatePage(){
   document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.getAttribute('data-i18n')); });
   document.querySelectorAll('[data-i18n-ph]').forEach(el => { el.setAttribute('placeholder', t(el.getAttribute('data-i18n-ph'))); });
   document.querySelectorAll('[data-i18n-title]').forEach(el => { el.setAttribute('title', t(el.getAttribute('data-i18n-title'))); });
+  document.querySelectorAll('[data-i18n-aria-label]').forEach(el => { el.setAttribute('aria-label', t(el.getAttribute('data-i18n-aria-label'))); });
 }
 function buildLangOptions(){
   const sel = document.getElementById('langSel');
@@ -756,9 +788,15 @@ const THEME_PRESETS = {
   seafoam:    { base:'dark',  bg:'#102a2c', panel:'#1a3b3d', accent:'#5dcaa5', accent2:'#80cbc4', text:'#d4e9e7', label:'Seafoam / Aqua' },
   lavender:   { base:'dark',  bg:'#1c1a2e', panel:'#2a2742', accent:'#b4a7e8', accent2:'#d4b8e8', text:'#e4e0f5', label:'Lavender / Moonlight' },
 };
-// system / custom を含む循環順。ヘッダーのボタンはこの順で切り替える。
-const THEME_CYCLE = ['system','light','dark','midnight','nord','solarized','rose','forest',
-  'catppuccin','tokyonight','rosepine','everforest','gruvbox','sepia','seafoam','lavender','custom'];
+// テーマ一覧の並び順。明るい系と暗い系が交互に混ざると切替時に眩しいので、トーンで
+// まとめる（system → 暗系 → 明系 → custom）。base はプリセット定義から拾うので、
+// プリセットを足しても自動で正しいグループに入る。ヘッダーのプルダウンと設定の
+// <select> はどちらもこの順を使う。
+const THEME_ORDER = (() => {
+  const dark  = Object.keys(THEME_PRESETS).filter(id => THEME_PRESETS[id].base === 'dark');
+  const light = Object.keys(THEME_PRESETS).filter(id => THEME_PRESETS[id].base === 'light');
+  return ['system', ...dark, ...light, 'custom'];
+})();
 
 const DEFAULT_CUSTOM = {
   base:'dark', bg:'#0f1419', panel:'#1a2027', panel2:'#222a33', text:'#e6e9ee',
@@ -772,6 +810,8 @@ const CUSTOM_FIELDS = [
 
 let currentThemeId = 'system';
 const themeSel = document.getElementById('themeSel');
+const themeBtn = document.getElementById('themeBtn');
+const themePop = document.getElementById('themePop');
 const mq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
 
 // ---- 色のミックス（hex→rgb→hex）----------------------------------------
@@ -911,6 +951,13 @@ function syncThemeControls(){
   if (themeSel) themeSel.value = currentThemeId;
   const nm = document.getElementById('themeBtnName');
   if (nm) nm.textContent = themeLabel(currentThemeId);
+  if (themePop){
+    for (const item of themePop.querySelectorAll('.theme-pop-item')){
+      const on = item.dataset.id === currentThemeId;
+      item.classList.toggle('is-current', on);
+      item.setAttribute('aria-checked', on ? 'true' : 'false');
+    }
+  }
 }
 function selectTheme(id){
   currentThemeId = id;
@@ -918,17 +965,112 @@ function selectTheme(id){
   renderTheme();
 }
 function buildThemeOptions(){
-  if (!themeSel) return;
-  themeSel.innerHTML = THEME_CYCLE.map(id => `<option value="${id}">${themeLabel(id)}</option>`).join('');
-  themeSel.value = currentThemeId;
+  if (themeSel){
+    themeSel.innerHTML = THEME_ORDER.map(id => `<option value="${id}">${esc(themeLabel(id))}</option>`).join('');
+    themeSel.value = currentThemeId;
+  }
+  buildThemePopover();
 }
-// 設定の select。ヘッダーのボタンと双方向同期。
+// ヘッダーのプルダウン中身を組み立てる。配色スウォッチは applyVars と同じく .style で
+// 設定し、innerHTML のインラインスタイルにしない（万一の CSS 注入を避ける）。ラベルは
+// textContent で入れるので esc 不要。custom は開くたびに再構築して現在の配色を映す。
+function buildThemePopover(){
+  if (!themePop) return;
+  themePop.textContent = '';
+  for (const id of THEME_ORDER){
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'theme-pop-item';
+    item.setAttribute('role', 'menuitemradio');
+    item.tabIndex = -1;                  // roving tabindex: 開いた時に現在項目だけ 0 にする
+    item.dataset.id = id;
+
+    const sw = document.createElement('span');
+    sw.className = 'sw';
+    if (id === 'system'){
+      sw.classList.add('sw-sys');
+    } else {
+      let bg, accent;
+      if (id === 'custom'){ const c = loadCustomTheme(); bg = c.bg; accent = c.accent; }
+      else { const p = THEME_PRESETS[id] || THEME_PRESETS.dark; bg = p.bg; accent = p.accent; }
+      sw.style.background = bg;
+      const dot = document.createElement('span');
+      dot.className = 'sw-dot';
+      dot.style.background = accent;
+      sw.appendChild(dot);
+    }
+
+    const label = document.createElement('span');
+    label.className = 'theme-pop-label';
+    label.textContent = themeLabel(id);
+
+    item.appendChild(sw);
+    item.appendChild(label);
+    themePop.appendChild(item);
+  }
+  syncThemeControls();
+}
+// 設定の select。ヘッダーのプルダウンと双方向同期。
 themeSel.addEventListener('change', () => selectTheme(themeSel.value));
-// ヘッダーの専用ボタン: クリックで循環。
-document.getElementById('themeBtn').addEventListener('click', () => {
-  let i = THEME_CYCLE.indexOf(currentThemeId);
-  if (i < 0) i = 0;
-  selectTheme(THEME_CYCLE[(i + 1) % THEME_CYCLE.length]);
+
+// ヘッダーのプルダウン: クリックで開閉し、一覧から直接選ぶ。
+// role="menu" に沿って矢印キーで項目を移動でき、開くと現在テーマにフォーカスし、
+// 閉じる（Esc・選択）とトリガーへフォーカスを戻す。
+function themePopItems(){ return Array.from(themePop.querySelectorAll('.theme-pop-item')); }
+function focusThemeItem(items, idx){
+  if (!items.length) return;
+  const i = ((idx % items.length) + items.length) % items.length;
+  for (const it of items) it.tabIndex = -1;   // roving tabindex
+  items[i].tabIndex = 0;
+  items[i].focus();
+  if (items[i].scrollIntoView) items[i].scrollIntoView({ block: 'nearest' });
+}
+function openThemePop(){
+  buildThemePopover();                 // custom スウォッチを最新にするため開くたびに再構築
+  themePop.hidden = false;
+  themeBtn.setAttribute('aria-expanded', 'true');
+  const items = themePopItems();
+  let cur = items.findIndex(it => it.dataset.id === currentThemeId);
+  focusThemeItem(items, cur < 0 ? 0 : cur);
+}
+function closeThemePop(returnFocus){
+  themePop.hidden = true;
+  themeBtn.setAttribute('aria-expanded', 'false');
+  if (returnFocus) themeBtn.focus();
+}
+themeBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (themePop.hidden) openThemePop(); else closeThemePop();
+});
+// 閉じているときに矢印キーで開き、先頭／末尾へフォーカスする（メニューボタンの慣習）。
+themeBtn.addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+  e.preventDefault();
+  if (themePop.hidden) openThemePop();
+  const items = themePopItems();
+  focusThemeItem(items, e.key === 'ArrowDown' ? 0 : items.length - 1);
+});
+themePop.addEventListener('click', (e) => {
+  const item = e.target.closest('.theme-pop-item');
+  if (!item) return;
+  selectTheme(item.dataset.id);
+  closeThemePop(true);
+});
+// 開いている間の矢印キー／Home／End で項目移動（Enter・Space は button の既定動作で選択）。
+themePop.addEventListener('keydown', (e) => {
+  const items = themePopItems();
+  const idx = items.indexOf(document.activeElement);
+  if (e.key === 'ArrowDown'){ e.preventDefault(); focusThemeItem(items, idx + 1); }
+  else if (e.key === 'ArrowUp'){ e.preventDefault(); focusThemeItem(items, idx - 1); }
+  else if (e.key === 'Home'){ e.preventDefault(); focusThemeItem(items, 0); }
+  else if (e.key === 'End'){ e.preventDefault(); focusThemeItem(items, items.length - 1); }
+});
+// 外側クリックで閉じる（フォーカスは戻さない）。Esc で閉じてトリガーへ戻す。
+document.addEventListener('click', (e) => {
+  if (!themePop.hidden && !themePop.contains(e.target) && !themeBtn.contains(e.target)) closeThemePop();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !themePop.hidden) closeThemePop(true);
 });
 // OS のダーク/ライト切替: system のときだけ追従。
 if (mq){
